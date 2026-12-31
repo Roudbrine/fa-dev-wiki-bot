@@ -729,9 +729,7 @@ class QAGateAndWriterTests(unittest.TestCase):
         active = [l for l in yml.splitlines() if l.strip() and not l.strip().startswith("#")]
         joined = "\n".join(active)
         self.assertIn("workflow_dispatch:", joined)
-        self.assertIn("schedule:", joined)
-        self.assertIn("'45 10 * * *'", joined)
-        self.assertIn("'0 7 * * *'", joined)
+        self.assertNotIn("schedule:", joined)
         self.assertIn("contents: write", joined)
         self.assertIn("https://dev.fandom.com/fa/api.php", joined)
         self.assertIn("gemini-4-helium", joined)

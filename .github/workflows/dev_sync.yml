@@ -1,9 +1,10 @@
 name: Dev Wiki FA Sync
 
 on:
-  schedule:
-    - cron: '45 10 * * *'  # 14:15 Asia/Tehran (main post-reset run)
-    - cron: '0 7 * * *'    # 10:30 Asia/Tehran (morning top-up before reset)
+  # Triggered exclusively via external Google Apps Script (workflow_dispatch)
+  # schedule:
+  #   - cron: '45 10 * * *'  # 14:15 Asia/Tehran (main post-reset run)
+  #   - cron: '0 7 * * *'    # 10:30 Asia/Tehran (morning top-up before reset)
   workflow_dispatch:
     inputs:
       limit:
