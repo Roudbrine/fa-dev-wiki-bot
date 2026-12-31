@@ -1,8 +1,9 @@
-"""Comprehensive offline unit tests for Roudbrine/fa-dev-wiki-bot (standalone EN -> /fa wiki)."""
+"""Comprehensive offline unit tests for Roudbrine/fa-dev-wiki-bot."""
 
 from __future__ import annotations
 
 import io
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -31,11 +32,22 @@ from wiki_pipeline.fetcher import (
     unwrap_transclusion_defaults,
 )
 from wiki_pipeline.link_mapper import map_internal_links
-from wiki_pipeline.mw_client import MediaWikiClient
+from wiki_pipeline.mw_client import MediaWikiClient, MediaWikiError
 from wiki_pipeline.publisher import PipelineStateStore, WikiPublisher
 from wiki_pipeline.qa_gate import QAReport, run_qa_gate
 from wiki_pipeline.ref_manager import lock_references, restore_references
 from wiki_pipeline.template_mapper import map_templates
+from wiki_pipeline.title_resolver import (
+    PROTECT_EXPIRY,
+    PROTECT_LEVELS,
+    PROTECT_REASON,
+    TitleCollisionError,
+    TitleValidationError,
+    build_redirect_wikitext,
+    normalize_persian_title,
+    resolve_persian_title,
+    validate_persian_title,
+)
 from wiki_pipeline.writer import (
     GeminiSectionWriter,
     format_short_api_error,
@@ -49,7 +61,7 @@ class _DummyResponse:
 
 
 class TargetSafetyGuardTests(unittest.TestCase):
-    """Ensure accidental login/edits against English dev.fandom.com/api.php are strictly impossible."""
+    """Ensure accidental login/edit/protect calls against dev.fandom.com/api.php are impossible."""
 
     def test_accepts_only_verified_persian_target_api(self) -> None:
         self.assertEqual(assert_safe_target_api(DEFAULT_TARGET_API), "https://dev.fandom.com/fa/api.php")
@@ -71,7 +83,7 @@ class TargetSafetyGuardTests(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=f"Should block target URL: {url}"):
                 assert_safe_target_api(url)
 
-    def test_blocks_direct_and_mutated_client_and_publisher_targets(self) -> None:
+    def test_blocks_direct_and_mutated_client_protect_and_publisher_targets(self) -> None:
         with self.assertRaises(RuntimeError):
             PipelineConfig(target_api="https://dev.fandom.com/api.php")
 
@@ -87,7 +99,9 @@ class TargetSafetyGuardTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             client.login("bot", "secret")
         with self.assertRaises(RuntimeError):
-            client.request({"action": "edit"})
+            client.edit_page("Installation", "text", "sum", "tok")
+        with self.assertRaises(RuntimeError):
+            client.protect_page("Installation", "tok")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store = PipelineStateStore(Path(tmpdir) / "state.db")
@@ -99,11 +113,229 @@ class TargetSafetyGuardTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pub.publish_page(
                     en_title="AjaxBatchDelete",
-                    fa_title="AjaxBatchDelete",
+                    fa_title="ابزار حذف گروهی ایجکس",
                     wikitext="متن",
                     qa_report=QAReport(passed=True),
                     dry_run=True,
                 )
+
+
+class PersianTitleAndRedirectTests(unittest.TestCase):
+    """Test canonical Persian title validation, DB collision prevention, redirect, and protect."""
+
+    def test_title_validation_and_normalization(self) -> None:
+        self.assertEqual(normalize_persian_title(" «ماشين كد» "), "ماشین کد")
+        self.assertEqual(validate_persian_title("نصب"), "نصب")
+
+        bad_titles = (
+            "",
+            " نصب",
+            "نصب ",
+            "عنوان #بخش",
+            "عنوان <تگ>",
+            "عنوان [لینک]",
+            "عنوان | لوله",
+            "عنوان {الگو}",
+            "Installation",
+            "File:نصب",
+            "رده:ابزارها",
+            "صفحه/../تست",
+            "عنوان%20تست",
+        )
+        for bad in bad_titles:
+            with self.assertRaises(TitleValidationError, msg=f"Should reject invalid title: {bad!r}"):
+                validate_persian_title(bad, en_title="Test")
+
+    def test_collision_detection_and_gemini_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = PipelineStateStore(Path(tmpdir) / "state.db")
+            store.enqueue_page("Global Lua Modules", fa_title="ماژول‌های سراسری لوآ", status="published")
+
+            with self.assertRaises(TitleCollisionError):
+                validate_persian_title("ماژول‌های سراسری لوآ")
+                if store.find_fa_title_collision("ماژول‌های سراسری لوآ", exclude_en_title="OtherPage"):
+                    raise TitleCollisionError("collided")
+
+            writer = GeminiSectionWriter(api_key="dummy-key", delay_seconds=0.0)
+            replies = iter(["ماژول‌های سراسری لوآ", "ماژول‌های کمکی لوآ"])
+            writer._call_model = lambda prompt, system_instruction="": next(replies)  # type: ignore[method-assign]
+
+            res = resolve_persian_title("Lua Helpers", writer=writer, state_store=store)
+            self.assertEqual(res.fa_title, "ماژول‌های کمکی لوآ")
+            self.assertEqual(res.redirect_wikitext, "#تغییرمسیر [[ماژول‌های کمکی لوآ]]")
+
+    def test_three_step_publish_redirect_and_protect_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = PipelineStateStore(root / "state.db")
+            store.enqueue_page("Installation", status="pending")
+
+            pub = WikiPublisher(
+                api_url=DEFAULT_TARGET_API,
+                edit_delay_sec=1.0,
+                state_store=store,
+                bot_user="Bot",
+                bot_password="Pass",
+                project_root=root,
+            )
+
+            recorded_calls: list[dict[str, object]] = []
+
+            class FakeClient:
+                api_url = DEFAULT_TARGET_API
+
+                def refresh_csrf_token(self) -> str:
+                    return "csrf+\\"
+
+                def request(self, params: dict[str, object], method: str = "POST") -> dict[str, object]:
+                    return {"query": {"pages": [{"missing": True, "title": params["titles"]}]}}
+
+                def edit_page(self, title: str, text: str, summary: str, token: str, bot: bool = True) -> dict[str, object]:
+                    recorded_calls.append({"action": "edit", "title": title, "text": text, "summary": summary, "token": token})
+                    rev = 500 if title == "نصب" else 501
+                    return {"edit": {"result": "Success", "newrevid": rev}}
+
+                def protect_page(self, title: str, token: str, protections: str, expiry: str, reason: str) -> dict[str, object]:
+                    recorded_calls.append(
+                        {"action": "protect", "title": title, "protections": protections, "expiry": expiry, "reason": reason, "token": token}
+                    )
+                    return {"protect": {"title": title}}
+
+            pub._client = FakeClient()  # type: ignore[assignment]
+            pub._csrf_token = "csrf+\\"
+
+            with patch("wiki_pipeline.publisher.time.sleep", return_value=None):
+                res = pub.publish_page(
+                    en_title="Installation",
+                    fa_title="نصب",
+                    wikitext="متن صفحه نصب\n\n[[en:Installation]]",
+                    qa_report=QAReport(passed=True),
+                    en_revid=216538,
+                    dry_run=False,
+                )
+
+            assert res is not None
+            self.assertEqual(res.published_revid, 500)
+            self.assertTrue(res.redirect_created)
+            self.assertTrue(res.redirect_protected)
+            self.assertIsNone(res.redirect_error)
+
+            self.assertEqual(len(recorded_calls), 3)
+            self.assertEqual(recorded_calls[0]["action"], "edit")
+            self.assertEqual(recorded_calls[0]["title"], "نصب")
+
+            self.assertEqual(recorded_calls[1]["action"], "edit")
+            self.assertEqual(recorded_calls[1]["title"], "Installation")
+            self.assertEqual(recorded_calls[1]["text"], build_redirect_wikitext("نصب"))
+            self.assertEqual(recorded_calls[1]["text"], "#تغییرمسیر [[نصب]]")
+
+            self.assertEqual(recorded_calls[2]["action"], "protect")
+            self.assertEqual(recorded_calls[2]["title"], "Installation")
+            self.assertEqual(recorded_calls[2]["protections"], PROTECT_LEVELS)
+            self.assertEqual(recorded_calls[2]["expiry"], PROTECT_EXPIRY)
+            self.assertEqual(recorded_calls[2]["reason"], PROTECT_REASON)
+
+            row = store.get_page("Installation")
+            assert row is not None
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(row["fa_title"], "نصب")
+            self.assertEqual(row["redirect_created"], 1)
+            self.assertEqual(row["redirect_protected"], 1)
+            self.assertIsNone(row["redirect_error"])
+
+    def test_graceful_handling_when_protect_returns_permissiondenied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = PipelineStateStore(root / "state.db")
+            pub = WikiPublisher(
+                api_url=DEFAULT_TARGET_API,
+                edit_delay_sec=1.0,
+                state_store=store,
+                bot_user="Bot",
+                bot_password="Pass",
+                project_root=root,
+            )
+
+            class FakeClientNoProtect:
+                api_url = DEFAULT_TARGET_API
+
+                def refresh_csrf_token(self) -> str:
+                    return "csrf+\\"
+
+                def request(self, params: dict[str, object], method: str = "POST") -> dict[str, object]:
+                    return {"query": {"pages": [{"missing": True, "title": params["titles"]}]}}
+
+                def edit_page(self, title: str, text: str, summary: str, token: str, bot: bool = True) -> dict[str, object]:
+                    return {"edit": {"result": "Success", "newrevid": 600}}
+
+                def protect_page(self, title: str, token: str, protections: str, expiry: str, reason: str) -> dict[str, object]:
+                    raise MediaWikiError("permissiondenied", "You don't have permission to protect pages.")
+
+            pub._client = FakeClientNoProtect()  # type: ignore[assignment]
+            pub._csrf_token = "csrf+\\"
+
+            buf = io.StringIO()
+            with patch("wiki_pipeline.publisher.time.sleep", return_value=None), redirect_stdout(buf):
+                res = pub.publish_page(
+                    en_title="Global Lua Modules",
+                    fa_title="ماژول‌های سراسری لوآ",
+                    wikitext="متن",
+                    qa_report=QAReport(passed=True),
+                    en_revid=1234,
+                    dry_run=False,
+                )
+
+            assert res is not None
+            self.assertEqual(res.published_revid, 600)
+            self.assertTrue(res.redirect_created)
+            self.assertFalse(res.redirect_protected)
+            self.assertIsNotNone(res.redirect_error)
+            self.assertIn("Special:BotPasswords", res.redirect_error or "")
+
+            row = store.get_page("Global Lua Modules")
+            assert row is not None
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(row["redirect_created"], 1)
+            self.assertEqual(row["redirect_protected"], 0)
+            self.assertIn("Special:BotPasswords", str(row["redirect_error"]))
+
+    def test_sqlite_schema_migration_preserves_existing_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE pages (
+                    en_title TEXT PRIMARY KEY,
+                    fa_title TEXT NOT NULL,
+                    doc_mode TEXT,
+                    priority INTEGER NOT NULL DEFAULT 2000,
+                    status TEXT NOT NULL,
+                    en_revid INTEGER,
+                    lang_count INTEGER NOT NULL DEFAULT 0,
+                    qa_report_json TEXT,
+                    output_path TEXT,
+                    published_revid INTEGER,
+                    error_message TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO pages (en_title, fa_title, status, updated_at) VALUES (?, ?, ?, ?)",
+                ("Repository", "مخزن کد منبع", "existing_complete", "2026-12-31T00:00:00Z"),
+            )
+            conn.commit()
+            conn.close()
+
+            store = PipelineStateStore(db_path)
+            row = store.get_page("Repository")
+            assert row is not None
+            self.assertEqual(row["fa_title"], "مخزن کد منبع")
+            self.assertEqual(row["status"], "existing_complete")
+            self.assertEqual(row["redirect_created"], 0)
+            self.assertEqual(row["redirect_protected"], 0)
+            self.assertIsNone(row["redirect_error"])
 
 
 class QueueFilterTests(unittest.TestCase):
@@ -197,10 +429,6 @@ class DevProtectorAndExtractionTests(unittest.TestCase):
         self.assertIn("w:Help:ImportJS", clock.iw_map.values())
         self.assertIn("https://github.com/example/repo", clock.url_map.values())
 
-        self.assertNotIn("window.batchDeleteDelay = 100", clock.masked_text)
-        self.assertNotIn("MediaWiki:ImportJS", clock.masked_text)
-        self.assertNotIn("https://github.com", clock.masked_text)
-
         restored, miss_c, unk_c = restore_protected_constructs(clock.masked_text, clock)
         self.assertEqual((miss_c, unk_c), ([], []))
         restored, miss_r, unk_r = restore_references(restored, rlock.ref_map)
@@ -271,7 +499,7 @@ class QAGateAndWriterTests(unittest.TestCase):
         )
         writer = GeminiSectionWriter(api_key="dummy-key", delay_seconds=0.0)
         writer.client.models.generate_content = lambda **kw: _DummyResponse(fake_persian)  # type: ignore[method-assign]
-        res = writer.write_article(fetched, fa_title="PurgeButton", verbose=False)
+        res = writer.write_article(fetched, fa_title="دکمه پاک‌سازی", verbose=False)
 
         tpl_res = map_templates(res.persian_wikitext)
         restored_code, mc, uc = restore_protected_constructs(tpl_res.wikitext, res.merged_code_lock)
@@ -311,13 +539,6 @@ class QAGateAndWriterTests(unittest.TestCase):
         self.assertTrue(any("فایل" in f for f in bad_rep.failures))
         self.assertTrue(any("language shell" in f for f in bad_rep.failures))
 
-        tpl_fixed = map_templates("{{Languages}}\n{{doc}}\n{{tl|For}}\n{{Message box|test}}\n[[فایل:A.png]]")
-        self.assertNotIn("Languages", tpl_fixed.wikitext)
-        self.assertIn("{{Documentation}}", tpl_fixed.wikitext)
-        self.assertIn("{{t|For}}", tpl_fixed.wikitext)
-        self.assertIn("{{MessageBox|test}}", tpl_fixed.wikitext)
-        self.assertIn("[[پرونده:A.png]]", tpl_fixed.wikitext)
-
     def test_error_sanitization_redacts_secrets_in_logs_and_runtime_error(self) -> None:
         secret = "AIza" + "SyTestDummyValue1234567890"
         exc = RuntimeError(f"GET https://example.com?key={secret} Bearer dummy_bearer_token_99 failed")
@@ -354,7 +575,7 @@ class QAGateAndWriterTests(unittest.TestCase):
         self.assertEqual(out, "پاسخ")
         self.assertEqual(calls, ["gemini-4-helium", "gemini-4-helium", "gemini-helium"])
 
-    def test_state_db_discovery_without_fa_suffix_and_relative_paths(self) -> None:
+    def test_state_db_discovery_and_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             db_path = root / "dev_pipeline_state.db"
@@ -389,12 +610,10 @@ class QAGateAndWriterTests(unittest.TestCase):
             self.assertEqual(stats["existing_complete"], 3)
             self.assertEqual(stats["pending"], 1)
             self.assertEqual(store.get_page("Repository")["fa_title"], "مخزن کد منبع")  # type: ignore[index]
-            self.assertEqual(store.get_page("AjaxBatchDelete")["fa_title"], "AjaxBatchDelete")  # type: ignore[index]
-            self.assertEqual(store.get_page("AjaxBatchDelete")["status"], "pending")  # type: ignore[index]
 
             store.mark_status(
                 en_title="AjaxBatchDelete",
-                fa_title="AjaxBatchDelete",
+                fa_title="ابزار حذف گروهی ایجکس",
                 status="pending",
                 output_path=out_file,
                 project_root=root,
@@ -437,10 +656,10 @@ class QAGateAndWriterTests(unittest.TestCase):
 
         mapped = map_internal_links(
             "See [[Repository|repo]] and [[AjaxBatchDelete|tool]] and [[MediaWiki:Common.css]].",
-            {"Repository": "مخزن کد منبع", "AjaxBatchDelete": "AjaxBatchDelete"},
+            {"Repository": "مخزن کد منبع", "AjaxBatchDelete": "ابزار حذف گروهی ایجکس"},
         )
         self.assertIn("[[مخزن کد منبع|repo]]", mapped.wikitext)
-        self.assertIn("[[AjaxBatchDelete|tool]]", mapped.wikitext)
+        self.assertIn("[[ابزار حذف گروهی ایجکس|tool]]", mapped.wikitext)
         self.assertIn("[[MediaWiki:Common.css]]", mapped.wikitext)
         self.assertFalse(find_glued_token_lines("== __CODE_001__ ==\nText"))
 

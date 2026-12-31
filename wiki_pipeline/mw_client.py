@@ -140,3 +140,48 @@ class MediaWikiClient:
             method="GET",
         )
         return str(resp["query"]["tokens"]["csrftoken"])
+
+    def edit_page(
+        self,
+        title: str,
+        text: str,
+        summary: str,
+        token: str,
+        bot: bool = True,
+    ) -> dict[str, Any]:
+        """Publish or update a wiki page strictly on the verified Persian wiki."""
+        assert_safe_target_api(self.api_url)
+        params: dict[str, Any] = {
+            "action": "edit",
+            "title": title,
+            "text": text,
+            "summary": summary,
+            "token": token,
+            "format": "json",
+        }
+        if bot:
+            params["bot"] = "1"
+        return self.request(params, method="POST")
+
+    def protect_page(
+        self,
+        title: str,
+        token: str,
+        protections: str = "edit=sysop|move=sysop",
+        expiry: str = "infinite",
+        reason: str = "قفل تغییرمسیر انگلیسی برای جلوگیری از ویرایش یا خرابکاری",
+    ) -> dict[str, Any]:
+        """Protect a page (e.g., an English redirect) strictly on the verified Persian wiki."""
+        assert_safe_target_api(self.api_url)
+        return self.request(
+            {
+                "action": "protect",
+                "title": title,
+                "protections": protections,
+                "expiry": expiry,
+                "reason": reason,
+                "token": token,
+                "format": "json",
+            },
+            method="POST",
+        )

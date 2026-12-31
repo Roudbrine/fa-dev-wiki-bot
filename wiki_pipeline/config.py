@@ -59,6 +59,23 @@ def to_relative_project_path(path: Path | None, project_root: Path = PROJECT_ROO
         return Path(path.name).as_posix()
 
 
+def redact_secrets(text: str) -> str:
+    """Scrub API keys, query passwords/tokens, and Bearer headers before logging or DB storage."""
+    import re
+
+    return re.sub(
+        r"AIza[0-9A-Za-z_-]{8,}"
+        r"|([?&](?:key|api_key|token|lgpassword|lgtoken)=)[^&\s\"']+"
+        r"|(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        lambda m: (
+            f"{m.group(1)}***" if m.group(1)
+            else (f"{m.group(2)}***" if m.group(2) else "AIza***")
+        ),
+        text,
+        flags=re.I,
+    )
+
+
 @dataclass(slots=True)
 class PipelineConfig:
     """Runtime configuration loaded from environment variables / local .env without secret exposure."""

@@ -23,6 +23,7 @@ from .publisher import PipelineStateStore, WikiPublisher
 from .qa_gate import QAReport, normalize_persian_wikitext, run_qa_gate
 from .ref_manager import lock_references, restore_references
 from .template_mapper import map_templates
+from .title_resolver import resolve_persian_title
 from .writer import GeminiSectionWriter
 
 
@@ -61,7 +62,7 @@ def run_single_page(
     writer: GeminiSectionWriter | None = None,
     publisher: WikiPublisher | None = None,
 ) -> int:
-    """Execute Fetch (dev.fandom.com) -> Lock -> Translate -> Map/Restore -> QA Gate -> Publish (dev.fandom.com/fa)."""
+    """Execute Fetch -> Title Resolve -> Translate -> Map/Restore -> QA Gate -> Publish + Redirect + Lock."""
     excluded, reason = should_exclude_title(page_title)
     if excluded:
         print(f"Skipping excluded page '{page_title}': {reason}", flush=True)
@@ -78,34 +79,48 @@ def run_single_page(
 
     print(f"[1/6] Fetching English source for '{page_title}' from {cfg.source_api}...", flush=True)
     fetched = fetch_english_dev_page(page_title, api_url=cfg.source_api, retries=cfg.max_retries)
-    stored_fa = str(existing.get("fa_title", "")).strip() if existing else ""
-    fa_title = stored_fa if (stored_fa and not stored_fa.lower().endswith("/fa")) else fetched.canonical_title
+
+    active_writer: GeminiSectionWriter | None = writer
+    if active_writer is None and cfg.gemini_api_key:
+        active_writer = GeminiSectionWriter(
+            api_key=cfg.gemini_api_key,
+            model=cfg.model,
+            delay_seconds=cfg.gemini_delay_sec,
+            max_retries=cfg.max_retries,
+            glossary_path=cfg.glossary_path,
+        )
+
+    existing_fa_hint = str(existing.get("fa_title", "")).strip() if existing else None
+    title_res = resolve_persian_title(
+        en_title=fetched.canonical_title,
+        writer=active_writer,
+        state_store=state_store,
+        glossary_path=cfg.glossary_path,
+        existing_fa_hint=existing_fa_hint,
+    )
     print(
-        f"  Fetched '{fetched.canonical_title}' -> target '{fa_title}' on {cfg.target_api} "
-        f"(src='{fetched.source_page_used}', revid={fetched.revid}, standalone_chars={len(fetched.standalone_wikitext)})",
+        f"  [Title] EN='{fetched.canonical_title}' -> FA='{title_res.fa_title}' (method={title_res.method})\n"
+        f"  [Redirect] {fetched.canonical_title} -> {title_res.redirect_wikitext}\n"
+        f"  [Protect]  protections={title_res.protect_protections} | expiry={title_res.protect_expiry} | "
+        f"reason={title_res.protect_reason}",
         flush=True,
     )
 
-    if dry_run and not cfg.gemini_api_key:
+    if dry_run and active_writer is None:
         rlock = lock_references(fetched.standalone_wikitext)
         clock = lock_protected_constructs(rlock.masked_text)
         print(
-            f"[DRY-RUN LOCK PREVIEW] source={cfg.source_api} target={cfg.target_api} | "
-            f"refs={len(rlock.ref_map)}, code={len(clock.code_map)}, "
-            f"mwpage={len(clock.mwpage_map)}, ident={len(clock.ident_map)}, lang_iws={len(clock.lang_interwikis)}",
+            f"[DRY-RUN PREVIEW] source={cfg.source_api} target={cfg.target_api} | "
+            f"en='{fetched.canonical_title}' -> fa='{title_res.fa_title}' | "
+            f"refs={len(rlock.ref_map)}, code={len(clock.code_map)}, mwpage={len(clock.mwpage_map)}, "
+            f"ident={len(clock.ident_map)} | 0 live edits.",
             flush=True,
         )
         return 0
 
-    active_writer = writer or GeminiSectionWriter(
-        api_key=cfg.gemini_api_key,
-        model=cfg.model,
-        delay_seconds=cfg.gemini_delay_sec,
-        max_retries=cfg.max_retries,
-        glossary_path=cfg.glossary_path,
-    )
+    assert active_writer is not None
     print(f"[2/6] Locking constructs and translating standalone prose via Gemini ({cfg.model})...", flush=True)
-    write_result = active_writer.write_article(fetched, fa_title=fa_title, verbose=True)
+    write_result = active_writer.write_article(fetched, fa_title=title_res.fa_title, verbose=True)
 
     title_map = state_store.get_translated_target_map()
 
@@ -141,7 +156,12 @@ def run_single_page(
 
     if not qa_report.passed and write_result.used_batching:
         print(f"  [Batched QA retry] Retrying '{fetched.canonical_title}' without batching...", flush=True)
-        write_result = active_writer.write_article(fetched, fa_title=fa_title, verbose=True, enable_batching=False)
+        write_result = active_writer.write_article(
+            fetched,
+            fa_title=title_res.fa_title,
+            verbose=True,
+            enable_batching=False,
+        )
         final_fa, qa_report = _postprocess_and_qa(write_result)
 
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", fetched.canonical_title).strip("_").lower() or "page"
@@ -150,7 +170,7 @@ def run_single_page(
     resolved_out.write_text(final_fa, encoding="utf-8")
     print(f"[4/6] Saved standalone Persian draft ({len(final_fa)} chars)", flush=True)
 
-    print_qa_report(fetched.canonical_title, fa_title, fetched.revid, write_result.model_used, qa_report)
+    print_qa_report(fetched.canonical_title, title_res.fa_title, fetched.revid, write_result.model_used, qa_report)
 
     print(f"[5/6] Publisher ({cfg.target_api}) / SQLite state update...", flush=True)
     active_publisher = publisher or WikiPublisher(
@@ -162,9 +182,9 @@ def run_single_page(
         project_root=cfg.project_root,
     )
     try:
-        revid = active_publisher.publish_page(
+        pub_res = active_publisher.publish_page(
             en_title=fetched.canonical_title,
-            fa_title=fa_title,
+            fa_title=title_res.fa_title,
             wikitext=final_fa,
             qa_report=qa_report,
             en_revid=fetched.revid,
@@ -173,16 +193,21 @@ def run_single_page(
             output_path=resolved_out,
         )
     except ValueError as exc:
-        print(f"  [BLOCKED BY QA GATE] {exc}", file=sys.stderr)
+        print(f"  [BLOCKED BY QA GATE / TITLE] {exc}", file=sys.stderr)
         return 2
     except PermissionError as exc:
         print(f"  [PROTECTED EXISTING TARGET] {exc}", flush=True)
         return 0
 
-    if dry_run:
+    if dry_run or pub_res is None:
         print(f"  DRY RUN complete: 0 edits sent to {cfg.target_api}.")
     else:
-        print(f"[6/6] Published '{fa_title}' on {cfg.target_api} (revid={revid}).")
+        print(
+            f"[6/6] Published '{pub_res.fa_title}' (revid={pub_res.published_revid}) | "
+            f"redirect_created={pub_res.redirect_created} | redirect_protected={pub_res.redirect_protected}."
+        )
+        if pub_res.redirect_error:
+            print(f"  [Redirect/Protect Note] {pub_res.redirect_error}")
     return 0
 
 

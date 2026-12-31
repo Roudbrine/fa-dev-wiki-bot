@@ -121,14 +121,15 @@ def run_batch(
             short_msg = f"{en_title}: {format_short_api_error(exc)}"
             batch_errors.append(short_msg)
             row = store.get_page(en_title) or {}
-            store.mark_status(
-                en_title=en_title,
-                fa_title=str(row.get("fa_title") or en_title),
-                status="pending",
-                output_path=out_path if out_path.exists() else None,
-                error_message=short_msg,
-                project_root=cfg.project_root,
-            )
+            if row.get("status") != "published":
+                store.mark_status(
+                    en_title=en_title,
+                    fa_title=str(row.get("fa_title") or en_title),
+                    status="pending",
+                    output_path=out_path if out_path.exists() else None,
+                    error_message=short_msg,
+                    project_root=cfg.project_root,
+                )
             print(f"  [ERROR] {short_msg}", flush=True)
             if is_quota:
                 print("  [BATCH STOPPED] Gemini daily quota exhausted; exiting cleanly (0).", flush=True)

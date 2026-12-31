@@ -26,6 +26,7 @@ from .config import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GLOSSARY_PATH,
     SERIES_4_FALLBACK_MODELS,
+    redact_secrets,
 )
 from .fetcher import FetchedPage
 from .qa_gate import BANNED_BOILERPLATE_PATTERNS
@@ -218,17 +219,7 @@ def format_short_api_error(exc: Exception, max_len: int = 160) -> str:
         raw_msg = re.sub(r"\s+", " ", str(exc)).strip()
         out = f"{name}: {raw_msg}" if raw_msg else name
 
-    out = re.sub(
-        r"AIza[0-9A-Za-z_-]{8,}"
-        r"|([?&](?:key|api_key|token|lgpassword|lgtoken)=)[^&\s\"']+"
-        r"|(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}",
-        lambda m: (
-            f"{m.group(1)}***" if m.group(1)
-            else (f"{m.group(2)}***" if m.group(2) else "AIza***")
-        ),
-        out,
-        flags=re.I,
-    )
+    out = redact_secrets(out)
     if len(out) > max_len:
         return out[: max_len - 3].rstrip() + "..."
     return out

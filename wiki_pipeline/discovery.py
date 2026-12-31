@@ -14,6 +14,7 @@ from .config import (
     assert_safe_target_api,
 )
 from .fetcher import request_json
+from .title_resolver import CANONICAL_PERSIAN_TITLES, normalize_persian_title
 
 if TYPE_CHECKING:
     from .publisher import PipelineStateStore
@@ -157,14 +158,18 @@ def list_all_mainspace_pages(
 
 
 def fetch_existing_target_map(target_api: str = DEFAULT_TARGET_API) -> dict[str, str]:
-    """Return lowercase en_title -> live fa_title for pages already existing on dev.fandom.com/fa."""
+    """Return lowercase en_title -> live fa_title for pages & redirects already on dev.fandom.com/fa."""
     assert_safe_target_api(target_api)
     en_to_fa: dict[str, str] = {}
 
-    # 1. All existing non-redirect and redirect titles on target FA wiki
+    # 1. All existing non-redirect & redirect titles on target FA wiki
     all_target_titles = list_all_mainspace_pages(target_api, filterredir="all")
+    canonical_reverse = {normalize_persian_title(v): k for k, v in CANONICAL_PERSIAN_TITLES.items()}
     for t in all_target_titles:
         en_to_fa[t.lower()] = t
+        matched_en = canonical_reverse.get(normalize_persian_title(t))
+        if matched_en:
+            en_to_fa[matched_en.lower()] = t
 
     # 2. Resolve redirects in batches of 50 so e.g. 'Repository' -> 'مخزن کد منبع'
     redirect_titles = list_all_mainspace_pages(target_api, filterredir="redirects")
@@ -213,7 +218,7 @@ def sync_discovery_queue(
     source_api: str = DEFAULT_SOURCE_API,
     target_api: str = DEFAULT_TARGET_API,
 ) -> dict[str, Any]:
-    """Scan English source_api and mark pages already present on target_api as existing_complete."""
+    """Scan English source_api and mark live target_api pages/redirects as existing_complete."""
     assert_safe_target_api(target_api)
     mw_langs = fetch_site_languages(source_api)
     all_ns0 = list_all_mainspace_pages(source_api, filterredir="nonredirects")
@@ -260,6 +265,18 @@ def sync_discovery_queue(
             prio = 2000 + idx
 
         existing_fa = existing_target_map.get(title.lower())
+        existing_row = store.get_page(title)
+        if existing_row and existing_row.get("status") == "published":
+            # Keep bot-published rows as 'published'
+            store.enqueue_page(
+                en_title=title,
+                fa_title=str(existing_row["fa_title"]),
+                priority=prio,
+                status="published",
+                lang_count=lang_counts.get(title, 0),
+            )
+            continue
+
         if existing_fa:
             fa_title = existing_fa
             status = "existing_complete"
