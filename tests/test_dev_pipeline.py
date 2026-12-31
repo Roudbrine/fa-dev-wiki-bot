@@ -18,12 +18,16 @@ from wiki_pipeline.code_protector import (
     restore_protected_constructs,
 )
 from wiki_pipeline.config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_TIMEOUT_MS,
     DEFAULT_SOURCE_API,
     DEFAULT_TARGET_API,
+    MIN_GEMINI_TIMEOUT_MS,
     PROJECT_ROOT,
     SERIES_4_FALLBACK_MODELS,
     PipelineConfig,
     assert_safe_target_api,
+    validate_gemini_4_plus_model,
 )
 from wiki_pipeline.discovery import should_exclude_title, sync_discovery_queue
 from wiki_pipeline.fetcher import (
@@ -51,6 +55,7 @@ from wiki_pipeline.title_resolver import (
 from wiki_pipeline.writer import (
     GeminiSectionWriter,
     format_short_api_error,
+    split_into_sections,
 )
 
 
@@ -552,28 +557,114 @@ class QAGateAndWriterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             writer._call_model("hi")
 
-        self.assertEqual(SERIES_4_FALLBACK_MODELS, ("gemini-4-helium", "gemini-helium", "gemini-4-hydrogen"))
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-4-helium")
+        self.assertEqual(SERIES_4_FALLBACK_MODELS, ("gemini-4-helium", "gemini-4-hydrogen"))
+        self.assertNotIn("gemini-helium", SERIES_4_FALLBACK_MODELS)
+        self.assertGreaterEqual(DEFAULT_GEMINI_TIMEOUT_MS, 180_000)
+        self.assertEqual(MIN_GEMINI_TIMEOUT_MS, 180_000)
+
+        for bad in (
+            "",
+            "gemini-helium",
+            "gemini-2.5-flash",
+            "gemini-3-pro",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-4-flash",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject model: {bad!r}"):
+                validate_gemini_4_plus_model(bad)
+            with self.assertRaises(ValueError):
+                PipelineConfig(model=bad)
+            with self.assertRaises(ValueError):
+                GeminiSectionWriter(api_key="dummy-key", model=bad)
+
+        with self.assertRaises(ValueError):
+            GeminiSectionWriter(
+                api_key="dummy-key",
+                model="gemini-4-helium",
+                fallback_models=("gemini-4-helium", "gemini-3.5-flash-lite"),
+            )
+
+        for good in ("gemini-4-helium", "gemini-4-hydrogen", "models/gemini-4-helium", "gemini-5-pro"):
+            self.assertTrue(validate_gemini_4_plus_model(good).startswith("gemini-"))
 
         w2 = GeminiSectionWriter(
             api_key="dummy-key",
             model="gemini-4-helium",
             delay_seconds=0.0,
             max_retries=5,
-            fallback_models=("gemini-4-helium", "gemini-helium"),
+            request_timeout_ms=60_000,
+            fallback_models=("gemini-4-helium", "gemini-4-hydrogen"),
         )
+        self.assertGreaterEqual(w2.request_timeout_ms, 180_000)
         calls: list[str] = []
+        sleeps: list[float] = []
 
         def fake_gen(*, model: str, contents: str, config: object) -> _DummyResponse:
             calls.append(model)
             if model == "gemini-4-helium":
-                raise genai_errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}})
+                raise genai_errors.ServerError(504, {"error": {"code": 504, "status": "DEADLINE_EXCEEDED", "message": "timeout"}})
             return _DummyResponse("پاسخ")
 
         w2.client.models.generate_content = fake_gen  # type: ignore[method-assign]
-        with patch("wiki_pipeline.writer.time.sleep", return_value=None), redirect_stdout(io.StringIO()):
+        with (
+            patch("wiki_pipeline.writer.time.sleep", side_effect=lambda s: sleeps.append(s)),
+            redirect_stdout(io.StringIO()),
+        ):
             out = w2._call_model("hello")
         self.assertEqual(out, "پاسخ")
-        self.assertEqual(calls, ["gemini-4-helium", "gemini-4-helium", "gemini-helium"])
+        self.assertEqual(calls, ["gemini-4-helium"] * 4 + ["gemini-4-hydrogen"])
+        self.assertEqual(len(sleeps), 3)
+        self.assertGreaterEqual(sleeps[0], 15.0)
+        self.assertGreaterEqual(sleeps[1], 35.0)
+        self.assertGreaterEqual(sleeps[2], 60.0)
+
+        # Verify exhausted 429 models are skipped and stop cleanly when both exhaust
+        w3 = GeminiSectionWriter(
+            api_key="dummy-key",
+            model="gemini-4-helium",
+            delay_seconds=0.0,
+            max_retries=5,
+            fallback_models=("gemini-4-helium", "gemini-4-hydrogen"),
+        )
+        q_calls: list[str] = []
+
+        def quota_gen(*, model: str, contents: str, config: object) -> _DummyResponse:
+            q_calls.append(model)
+            if model == "gemini-4-helium":
+                raise genai_errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "perday quota"}})
+            return _DummyResponse("متن")
+
+        w3.client.models.generate_content = quota_gen  # type: ignore[method-assign]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(w3._call_model("q1"), "متن")
+            self.assertEqual(w3._call_model("q2"), "متن")
+        self.assertEqual(q_calls, ["gemini-4-helium", "gemini-4-hydrogen", "gemini-4-hydrogen"])
+
+        def quota_all(*, model: str, contents: str, config: object) -> _DummyResponse:
+            q_calls.append(model)
+            raise genai_errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "exceeded your current quota"}})
+
+        w3.client.models.generate_content = quota_all  # type: ignore[method-assign]
+        with self.assertRaises(genai_errors.ClientError), redirect_stdout(io.StringIO()):
+            w3._call_model("q3")
+        before = len(q_calls)
+        with self.assertRaises(genai_errors.ClientError):
+            w3._call_model("q4")
+        self.assertEqual(len(q_calls), before)
+
+        # Smart chunking test: small stays 1 request, heavy splits cleanly <= ~5000 chars
+        small_doc = "Intro prose.\n\n== Usage ==\nShort usage guide.\n\n== Examples ==\nSimple call."
+        self.assertEqual(len([p for p in w3.plan_section_requests(small_doc) if p[0] == "llm"]), 1)
+
+        para = "Technical Fandom Dev Wiki documentation paragraph covering Lua module configuration.\n\n"
+        huge_doc = "== Configuration ==\n" + (para * 95)
+        parts = split_into_sections(huge_doc)
+        self.assertGreaterEqual(len(parts), 2)
+        for p in parts:
+            self.assertLessEqual(len(p), 5300)
+        self.assertGreaterEqual(len([p for p in w3.plan_section_requests(huge_doc) if p[0] == "llm"]), 2)
 
     def test_state_db_discovery_and_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -640,6 +731,10 @@ class QAGateAndWriterTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", joined)
         self.assertIn("contents: write", joined)
         self.assertIn("https://dev.fandom.com/fa/api.php", joined)
+        self.assertIn("gemini-4-helium", joined)
+        self.assertNotIn("gemini-3", joined.lower())
+        self.assertNotIn("flash", joined.lower())
+        self.assertNotIn("gemini-helium", joined)
         self.assertNotIn("pull_request", joined)
         self.assertNotIn("schedule:", joined)
 

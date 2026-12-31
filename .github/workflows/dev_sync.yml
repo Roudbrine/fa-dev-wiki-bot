@@ -15,7 +15,7 @@ on:
         required: false
         default: '15'
       model:
-        description: 'Primary Gemini model ID'
+        description: 'Primary Gemini 4+ model ID (gemini-4-helium or gemini-4-hydrogen)'
         required: false
         default: 'gemini-4-helium'
       dry_run:

@@ -2,10 +2,13 @@
 
 from .code_protector import CodeLockResult, lock_protected_constructs, restore_protected_constructs
 from .config import (
+    DEFAULT_GEMINI_MODEL,
     DEFAULT_SOURCE_API,
     DEFAULT_TARGET_API,
+    SERIES_4_FALLBACK_MODELS,
     PipelineConfig,
     assert_safe_target_api,
+    validate_gemini_4_plus_model,
 )
 from .fetcher import FetchedPage, fetch_english_dev_page
 from .link_mapper import LinkMapResult, map_internal_links
@@ -27,6 +30,7 @@ from .writer import ArticleWriteResult, GeminiSectionWriter
 __all__ = [
     "ArticleWriteResult",
     "CodeLockResult",
+    "DEFAULT_GEMINI_MODEL",
     "DEFAULT_SOURCE_API",
     "DEFAULT_TARGET_API",
     "FetchedPage",
@@ -37,6 +41,7 @@ __all__ = [
     "PublishResult",
     "QAReport",
     "RefLockResult",
+    "SERIES_4_FALLBACK_MODELS",
     "TemplateMapResult",
     "TitleCollisionError",
     "TitleResolutionResult",
@@ -55,5 +60,6 @@ __all__ = [
     "restore_protected_constructs",
     "restore_references",
     "run_qa_gate",
+    "validate_gemini_4_plus_model",
     "validate_persian_title",
 ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import time
@@ -24,9 +25,12 @@ from .code_protector import (
 )
 from .config import (
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_TIMEOUT_MS,
     DEFAULT_GLOSSARY_PATH,
+    MIN_GEMINI_TIMEOUT_MS,
     SERIES_4_FALLBACK_MODELS,
     redact_secrets,
+    validate_gemini_4_plus_model,
 )
 from .fetcher import FetchedPage
 from .qa_gate import BANNED_BOILERPLATE_PATTERNS
@@ -40,7 +44,10 @@ _ALL_HEADINGS_RE = re.compile(r"(?m)^={2,6}[^=\n].*?={2,6}\s*$")
 _CODE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n|\n\s*```\s*$")
 _FILE_LINK_NAME_RE = re.compile(r"\[\[(?:File|Image|پرونده|تصویر)\s*:\s*([^|\]]+)", re.I)
 _GALLERY_BLOCK_RE = re.compile(r"<gallery\b[^>]*>(.*?)</gallery>", re.S | re.I)
-_DEFAULT_BATCH_MAX_CHARS = 7000
+_RAW_OPEN_TAG_RE = re.compile(r"<(syntaxhighlight|source|pre|nowiki|gallery|templatedata|math|ref)\b(?:[^>]*)>", re.I)
+_SMALL_PAGE_SINGLE_CALL_CHARS = 5500
+_HEAVY_CHUNK_TARGET_MAX_CHARS = 5000
+_SERVER_BACKOFF_SECONDS: tuple[float, ...] = (15.0, 35.0, 60.0)
 
 _STANDARD_BYPASS_H2: dict[str, str] = {
     "see also": "جستارهای وابسته",
@@ -300,8 +307,117 @@ def try_bypass_template_section(section_text: str) -> str | None:
     return f"== {fa_heading} ==\n{body}".strip()
 
 
-def split_into_sections(wikitext: str, max_section_chars: int = 13_000) -> list[str]:
-    """Split standalone wikitext into lead + level-2 sections, keeping braces balanced."""
+def _is_wikitext_balanced_prefix(text: str) -> bool:
+    """Return True if text has zero unclosed comments, raw XML tags, {{}}, {||}, or [[]]."""
+    in_comment = False
+    raw_tag: str | None = None
+    tpl = 0
+    tbl = 0
+    lnk = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if in_comment:
+            end = text.find("-->", i)
+            if end < 0:
+                return False
+            in_comment = False
+            i = end + 3
+            continue
+        if raw_tag is not None:
+            idx = text.lower().find(f"</{raw_tag}", i)
+            if idx < 0:
+                return False
+            gt = text.find(">", idx)
+            if gt < 0:
+                return False
+            raw_tag = None
+            i = gt + 1
+            continue
+        if text.startswith("<!--", i):
+            in_comment = True
+            i += 4
+            continue
+        if text[i] == "<":
+            m = _RAW_OPEN_TAG_RE.match(text, i)
+            if m:
+                if not m.group(0).rstrip().endswith("/>"):
+                    raw_tag = m.group(1).lower()
+                i = m.end()
+                continue
+        two = text[i : i + 2]
+        if two == "{{":
+            tpl += 1
+            i += 2
+        elif two == "}}":
+            if tpl > 0:
+                tpl -= 1
+            i += 2
+        elif two == "{|":
+            tbl += 1
+            i += 2
+        elif two == "|}":
+            if tbl > 0:
+                tbl -= 1
+            i += 2
+        elif two == "[[":
+            lnk += 1
+            i += 2
+        elif two == "]]":
+            if lnk > 0:
+                lnk -= 1
+            i += 2
+        else:
+            i += 1
+    return not in_comment and raw_tag is None and tpl == 0 and tbl == 0 and lnk == 0
+
+
+def _split_oversized_block_on_paragraphs(
+    block: str,
+    max_chars: int = _HEAVY_CHUNK_TARGET_MAX_CHARS,
+) -> list[str]:
+    """Split an oversized wikitext section on paragraph or line boundaries at balanced syntax points."""
+    clean = block.strip()
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+
+    sep = "\n\n"
+    units = [u for u in re.split(r"\n{2,}", clean) if u.strip()]
+    if len(units) <= 1:
+        sep = "\n"
+        units = clean.splitlines()
+        if len(units) <= 1:
+            return [clean]
+
+    num_chunks = max(2, math.ceil(len(clean) / max_chars))
+    target_cap = min(max_chars, math.ceil(len(clean) / num_chunks) + 250)
+
+    out: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for unit in units:
+        if buf:
+            cand_prefix = sep.join(buf)
+            projected = buf_len + len(sep) + len(unit)
+            if projected > target_cap and len(cand_prefix) >= 400 and _is_wikitext_balanced_prefix(cand_prefix):
+                out.append(cand_prefix.strip())
+                buf = [unit]
+                buf_len = len(unit)
+                continue
+        buf.append(unit)
+        buf_len += (len(sep) if len(buf) > 1 else 0) + len(unit)
+
+    if buf:
+        last_piece = sep.join(buf).strip()
+        if out and len(last_piece) < 350 and len(out[-1]) + len(sep) + len(last_piece) <= max_chars + 400:
+            out[-1] = f"{out[-1]}{sep}{last_piece}".strip()
+        elif last_piece:
+            out.append(last_piece)
+    return out
+
+
+def split_into_sections(wikitext: str, max_section_chars: int = _HEAVY_CHUNK_TARGET_MAX_CHARS) -> list[str]:
+    """Split standalone wikitext into lead + level-2 sections, sub-splitting heavy sections on === or paragraphs."""
     raw_chunks = [chunk for chunk in _H2_SPLIT_RE.split(wikitext) if chunk.strip()]
     out_chunks: list[str] = []
     for chunk in raw_chunks:
@@ -309,31 +425,32 @@ def split_into_sections(wikitext: str, max_section_chars: int = 13_000) -> list[
             out_chunks.append(chunk)
             continue
         subchunks = [sub for sub in _H3_SPLIT_RE.split(chunk) if sub.strip()]
-        if len(subchunks) <= 1:
-            out_chunks.append(chunk)
-            continue
-        buf: list[str] = []
-        buf_len = 0
-        for sub in subchunks:
-            buf_joined = "".join(buf)
-            balanced_here = (
-                buf_joined.count("{{") == buf_joined.count("}}")
-                and buf_joined.count("{|") == buf_joined.count("|}")
-            )
-            if buf and balanced_here and buf_len + len(sub) > max_section_chars:
-                out_chunks.append(buf_joined.strip())
-                buf = [sub]
-                buf_len = len(sub)
-            else:
-                buf.append(sub)
-                buf_len += len(sub)
-        if buf:
-            out_chunks.append("".join(buf).strip())
+        if len(subchunks) > 1:
+            num_target = max(2, math.ceil(len(chunk) / max_section_chars))
+            balanced_cap = min(max_section_chars, math.ceil(len(chunk) / num_target) + 250)
+            grouped: list[str] = []
+            buf: list[str] = []
+            buf_len = 0
+            for sub in subchunks:
+                buf_joined = "".join(buf)
+                if buf and _is_wikitext_balanced_prefix(buf_joined) and buf_len + len(sub) > balanced_cap:
+                    grouped.append(buf_joined.strip())
+                    buf = [sub]
+                    buf_len = len(sub)
+                else:
+                    buf.append(sub)
+                    buf_len += len(sub)
+            if buf:
+                grouped.append("".join(buf).strip())
+            for grp in grouped:
+                out_chunks.extend(_split_oversized_block_on_paragraphs(grp, max_chars=max_section_chars))
+        else:
+            out_chunks.extend(_split_oversized_block_on_paragraphs(chunk, max_chars=max_section_chars))
     return out_chunks
 
 
 class GeminiSectionWriter:
-    """Writes standalone Persian Dev Wiki pages using Gemini Series-4 models with fallback."""
+    """Writes standalone Persian Dev Wiki pages using Gemini 4+ models strictly."""
 
     def __init__(
         self,
@@ -342,16 +459,23 @@ class GeminiSectionWriter:
         delay_seconds: float = 6.0,
         max_retries: int = 5,
         glossary_path: Path = DEFAULT_GLOSSARY_PATH,
-        request_timeout_ms: int = 90_000,
+        request_timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
         fallback_models: tuple[str, ...] = SERIES_4_FALLBACK_MODELS,
     ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is missing. Set it in .env or environment variables.")
         self.api_key = api_key
-        self.request_timeout_ms = request_timeout_ms
+        self.request_timeout_ms = max(MIN_GEMINI_TIMEOUT_MS, int(request_timeout_ms))
         self.client = self._new_client()
-        self.model = model
-        self.fallback_models = tuple(m for m in fallback_models if m and m != model)
+        self.model = validate_gemini_4_plus_model(model)
+        validated_fb: list[str] = []
+        for m in fallback_models:
+            if not m:
+                continue
+            vm = validate_gemini_4_plus_model(m)
+            if vm != self.model and vm not in validated_fb:
+                validated_fb.append(vm)
+        self.fallback_models = tuple(validated_fb)
         self.delay_seconds = max(0.0, float(delay_seconds))
         self.max_retries = max(1, int(max_retries))
         self.glossary_pairs = _load_glossary_pairs(glossary_path=glossary_path)
@@ -393,11 +517,11 @@ class GeminiSectionWriter:
         if not models_to_try:
             if self._last_quota_exc is not None:
                 raise self._last_quota_exc
-            raise RuntimeError("All configured Gemini models are exhausted.")
+            raise RuntimeError("All configured Gemini 4+ models are exhausted.")
 
         for model_idx, active_model in enumerate(models_to_try):
             server_failures = 0
-            server_max_retries = min(self.max_retries, 2)
+            max_server_retries = min(3, max(0, self.max_retries - 1))
 
             for attempt in range(self.max_retries):
                 self._respect_rate_limit()
@@ -439,13 +563,13 @@ class GeminiSectionWriter:
                     is_server_err = _is_server_or_timeout_error(exc)
                     if is_server_err:
                         server_failures += 1
-                        effective_limit = server_max_retries
-                        attempt_no = server_failures
+                        retries_exhausted = server_failures > max_server_retries or (attempt + 1 >= self.max_retries)
+                        retry_label = f"{server_failures}/{max_server_retries}"
                     else:
-                        effective_limit = self.max_retries
-                        attempt_no = attempt + 1
+                        retries_exhausted = attempt + 1 >= self.max_retries
+                        retry_label = f"{attempt + 1}/{self.max_retries}"
 
-                    if attempt_no >= effective_limit:
+                    if retries_exhausted:
                         if is_server_err and active_model not in self._deprioritized_models:
                             self._deprioritized_models.append(active_model)
                         if model_idx + 1 < len(models_to_try):
@@ -457,14 +581,15 @@ class GeminiSectionWriter:
                         raise
 
                     if is_server_err:
-                        wait = min(10.0, 2.5 * attempt_no + random.uniform(0.3, 1.0))
+                        base_wait = _SERVER_BACKOFF_SECONDS[min(server_failures - 1, len(_SERVER_BACKOFF_SECONDS) - 1)]
+                        wait = base_wait + random.uniform(0.5, 2.5)
                     else:
                         backoff = min(60.0, 5.0 * (2**attempt) + random.uniform(0.5, 2.0))
                         server_wait = _extract_retry_delay_seconds(exc)
                         wait = min(60.0, max(backoff, server_wait + 1.0)) if server_wait else backoff
 
                     print(
-                        f"  [Gemini retry {attempt_no}/{effective_limit}] {active_model}: {short_err} -> sleeping {wait:.1f}s",
+                        f"  [Gemini retry {retry_label}] {active_model}: {short_err} -> sleeping {wait:.1f}s",
                         flush=True,
                     )
                     if not isinstance(exc, genai_errors.APIError):
@@ -576,12 +701,71 @@ class GeminiSectionWriter:
         issues = self._validate_fragment(chunk_text, out, exp_refs, exp_locks, check_headings=True)
         return out, attempts, issues
 
+    def plan_section_requests(
+        self,
+        masked_english_wikitext: str,
+        enable_batching: bool = True,
+        max_batch_chars: int | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Keep small/medium pages (<=5500 chars) in 1 call; balance heavy pages into <=5000-char chunks."""
+        raw_sections = split_into_sections(masked_english_wikitext, max_section_chars=_HEAVY_CHUNK_TARGET_MAX_CHARS)
+        classified: list[tuple[str, str, str | None]] = []
+        total_llm_chars = 0
+        for sec in raw_sections:
+            bypassed = try_bypass_template_section(sec)
+            if bypassed is not None:
+                classified.append(("bypass", sec, bypassed))
+            else:
+                classified.append(("llm", sec, None))
+                total_llm_chars += len(sec)
+
+        if max_batch_chars is not None:
+            effective_cap = max_batch_chars
+        elif total_llm_chars <= _SMALL_PAGE_SINGLE_CALL_CHARS:
+            effective_cap = _SMALL_PAGE_SINGLE_CALL_CHARS
+        else:
+            num_target = max(2, math.ceil(total_llm_chars / _HEAVY_CHUNK_TARGET_MAX_CHARS))
+            effective_cap = min(
+                _HEAVY_CHUNK_TARGET_MAX_CHARS,
+                math.ceil(total_llm_chars / num_target) + 250,
+            )
+
+        plan_items: list[tuple[str, Any]] = []
+        idx = 0
+        while idx < len(classified):
+            kind, sec, bypassed = classified[idx]
+            if kind == "bypass":
+                plan_items.append(("bypass", (sec, bypassed)))
+                idx += 1
+                continue
+            if not enable_batching:
+                plan_items.append(("llm", [sec]))
+                idx += 1
+                continue
+
+            group = [sec]
+            group_chars = len(sec)
+            j = idx + 1
+            while j < len(classified):
+                n_kind, n_sec, _ = classified[j]
+                if n_kind == "bypass":
+                    break
+                if group_chars + 2 + len(n_sec) > effective_cap:
+                    break
+                group.append(n_sec)
+                group_chars += 2 + len(n_sec)
+                j += 1
+            plan_items.append(("llm", group))
+            idx = j
+        return plan_items
+
     def write_article(
         self,
         fetched: FetchedPage,
         fa_title: str | None = None,
         verbose: bool = True,
         enable_batching: bool = True,
+        max_batch_chars: int | None = None,
     ) -> ArticleWriteResult:
         """Translate a standalone English Dev Wiki page cleanly for dev.fandom.com/fa."""
         self.models_used.clear()
@@ -589,40 +773,12 @@ class GeminiSectionWriter:
 
         ref_lock = lock_references(fetched.standalone_wikitext)
         code_lock = lock_protected_constructs(ref_lock.masked_text)
-        raw_sections = split_into_sections(code_lock.masked_text)
-
-        plan_items: list[tuple[str, Any]] = []
-        bypassed_count = 0
-        for sec in raw_sections:
-            bypassed = try_bypass_template_section(sec)
-            if bypassed is not None:
-                bypassed_count += 1
-                plan_items.append(("bypass", (sec, bypassed)))
-            else:
-                plan_items.append(("llm", [sec]))
-
-        if enable_batching:
-            merged_plan: list[tuple[str, Any]] = []
-            buf: list[str] = []
-            buf_chars = 0
-            for kind, payload in plan_items:
-                if kind == "bypass":
-                    if buf:
-                        merged_plan.append(("llm", buf))
-                        buf, buf_chars = [], 0
-                    merged_plan.append(("bypass", payload))
-                    continue
-                sec = payload[0]
-                if buf and buf_chars + len(sec) > _DEFAULT_BATCH_MAX_CHARS:
-                    merged_plan.append(("llm", buf))
-                    buf = [sec]
-                    buf_chars = len(sec)
-                else:
-                    buf.append(sec)
-                    buf_chars += len(sec)
-            if buf:
-                merged_plan.append(("llm", buf))
-            plan_items = merged_plan
+        plan_items = self.plan_section_requests(
+            code_lock.masked_text,
+            enable_batching=enable_batching,
+            max_batch_chars=max_batch_chars,
+        )
+        bypassed_count = sum(1 for k, _ in plan_items if k == "bypass")
 
         llm_units = [p for k, p in plan_items if k == "llm"]
         used_batching = any(len(g) > 1 for g in llm_units)
