@@ -1,9 +1,9 @@
 name: Dev Wiki FA Sync
 
 on:
-  # Schedule disabled by default; trigger manually or externally via workflow_dispatch.
-  # schedule:
-  #   - cron: '25 10 * * *'
+  schedule:
+    - cron: '45 10 * * *'  # 14:15 Asia/Tehran (main post-reset run)
+    - cron: '0 7 * * *'    # 10:30 Asia/Tehran (morning top-up before reset)
   workflow_dispatch:
     inputs:
       limit:
