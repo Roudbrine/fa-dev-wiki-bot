@@ -1,8 +1,9 @@
-"""Configuration and environment loading for dev.fandom.com FA pipeline."""
+"""Configuration, separate EN->FA endpoints, and hard safety validation for dev.fandom.com/fa."""
 
 from __future__ import annotations
 
 import os
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,7 +14,8 @@ DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
 DEFAULT_GLOSSARY_PATH = PROJECT_ROOT / "dev_glossary.json"
 DEFAULT_STATE_DB_PATH = PROJECT_ROOT / "dev_pipeline_state.db"
 
-DEFAULT_API_URL = "https://dev.fandom.com/api.php"
+DEFAULT_SOURCE_API = "https://dev.fandom.com/api.php"
+DEFAULT_TARGET_API = "https://dev.fandom.com/fa/api.php"
 DEFAULT_GEMINI_MODEL = "gemini-4-helium"
 SERIES_4_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-4-helium",
@@ -24,6 +26,26 @@ DEFAULT_BATCH_LIMIT = 5
 DEFAULT_GEMINI_DELAY_SEC = 6.0
 DEFAULT_EDIT_DELAY_SEC = 15.0
 USER_AGENT = "DevWikiFaBot/1.0 (MediaWiki Action API)"
+
+
+def assert_safe_target_api(api_url: str) -> str:
+    """Strictly verify write/login target endpoint is https://dev.fandom.com/fa/api.php.
+
+    Raises RuntimeError immediately for the English main wiki (https://dev.fandom.com/api.php)
+    or any unverified endpoint so accidental English-wiki edits are impossible.
+    """
+    cleaned = (api_url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path
+
+    if scheme != "https" or netloc != "dev.fandom.com" or path.rstrip("/") != "/fa/api.php":
+        raise RuntimeError(
+            f"SAFETY GUARD BLOCKED: Refusing login/write to unverified target API '{api_url}'. "
+            f"Only '{DEFAULT_TARGET_API}' is allowed."
+        )
+    return DEFAULT_TARGET_API
 
 
 def to_relative_project_path(path: Path | None, project_root: Path = PROJECT_ROOT) -> str | None:
@@ -45,8 +67,8 @@ class PipelineConfig:
     env_path: Path = DEFAULT_ENV_PATH
     glossary_path: Path = DEFAULT_GLOSSARY_PATH
     state_db_path: Path = DEFAULT_STATE_DB_PATH
-    source_api: str = DEFAULT_API_URL
-    target_api: str = DEFAULT_API_URL
+    source_api: str = DEFAULT_SOURCE_API
+    target_api: str = DEFAULT_TARGET_API
     model: str = DEFAULT_GEMINI_MODEL
     gemini_delay_sec: float = DEFAULT_GEMINI_DELAY_SEC
     edit_delay_sec: float = DEFAULT_EDIT_DELAY_SEC
@@ -54,6 +76,9 @@ class PipelineConfig:
     gemini_api_key: str = field(default="", repr=False)
     bot_user: str = field(default="", repr=False)
     bot_password: str = field(default="", repr=False)
+
+    def __post_init__(self) -> None:
+        self.target_api = assert_safe_target_api(self.target_api)
 
     @classmethod
     def load(cls, env_path: Path | None = None, **overrides: object) -> "PipelineConfig":
@@ -63,7 +88,8 @@ class PipelineConfig:
             load_dotenv(resolved_env, override=False)
 
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        target_api = os.getenv("DEV_WIKI_API", "").strip() or DEFAULT_API_URL
+        source_api = os.getenv("DEV_SOURCE_API", "").strip() or DEFAULT_SOURCE_API
+        target_api = assert_safe_target_api(os.getenv("DEV_TARGET_API", "").strip() or DEFAULT_TARGET_API)
         bot_user = (
             os.getenv("FANDOM_BOT_USER", "").strip()
             or os.getenv("FANDOM_USERNAME", "").strip()
@@ -77,7 +103,7 @@ class PipelineConfig:
 
         cfg = cls(
             env_path=resolved_env,
-            source_api=target_api,
+            source_api=source_api,
             target_api=target_api,
             gemini_api_key=api_key,
             bot_user=bot_user,
@@ -86,4 +112,5 @@ class PipelineConfig:
         for key, value in overrides.items():
             if value is not None and hasattr(cfg, key):
                 setattr(cfg, key, value)
+        cfg.target_api = assert_safe_target_api(cfg.target_api)
         return cfg

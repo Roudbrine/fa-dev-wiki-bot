@@ -11,7 +11,7 @@ on:
         required: false
         default: '5'
       delay:
-        description: 'Seconds between MediaWiki edits on dev.fandom.com'
+        description: 'Seconds between MediaWiki edits on dev.fandom.com/fa'
         required: false
         default: '15'
       model:
@@ -19,7 +19,7 @@ on:
         required: false
         default: 'gemini-4-helium'
       dry_run:
-        description: 'Run translation and QA without editing dev.fandom.com'
+        description: 'Run translation and QA without editing dev.fandom.com/fa'
         required: false
         type: boolean
         default: false
@@ -56,6 +56,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FANDOM_BOT_USER: ${{ secrets.FANDOM_BOT_USER }}
           FANDOM_BOT_PASSWORD: ${{ secrets.FANDOM_BOT_PASSWORD }}
+          DEV_SOURCE_API: 'https://dev.fandom.com/api.php'
+          DEV_TARGET_API: 'https://dev.fandom.com/fa/api.php'
           INPUT_LIMIT: ${{ github.event.inputs.limit || '5' }}
           INPUT_DELAY: ${{ github.event.inputs.delay || '15' }}
           INPUT_MODEL: ${{ github.event.inputs.model || 'gemini-4-helium' }}

@@ -1,4 +1,4 @@
-"""Fetch English wikitext from dev.fandom.com and parse Dev Wiki translation structure."""
+"""Read-only fetcher from English dev.fandom.com converting pages cleanly for standalone Persian translation."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from .config import DEFAULT_API_URL, USER_AGENT
+from .config import DEFAULT_SOURCE_API, USER_AGENT
 
 _NOINCLUDE_RE = re.compile(r"<noinclude\b[^>]*>.*?</noinclude>", re.I | re.S)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -24,32 +24,41 @@ _XML_CODE_OPEN_RE = re.compile(
     r'''<!--|<(syntaxhighlight|source|pre|nowiki|code|templatedata|math)\b(?:[^>"']|"[^"]*"|'[^']*')*(/?)>''',
     re.I | re.S,
 )
+_I18N_DOC_CALL_RE = re.compile(
+    r"\{\{\s*i18n\s*\|\s*getMsg\s*\|\s*Documentation\s*\|\s*([a-zA-Z0-9_-]+)\s*\}\}",
+    re.I,
+)
+_DOC_HEADINGS_MAP: dict[str, str] = {
+    "installation": "Installation",
+    "usage": "Usage",
+    "configuration": "Configuration",
+    "parameters": "Parameters",
+    "examples": "Examples",
+    "see_also": "See also",
+    "notes": "Notes",
+    "dependencies": "Dependencies",
+    "changelog": "Changelog",
+    "troubleshooting": "Troubleshooting",
+    "description": "Description",
+    "credits": "Credits",
+    "localization": "Localization",
+    "internationalization": "Internationalization",
+}
 
 
 @dataclass(slots=True)
-class TransclusionParam:
-    """One named parameter extracted from a Dev Wiki <includeonly> doc page."""
-
-    key: str
-    default_en: str
-
-
-@dataclass(slots=True)
-class DevPageDocument:
-    """English Dev Wiki documentation payload ready for /fa translation."""
+class FetchedPage:
+    """Standalone English Dev Wiki page payload prepared for Persian translation."""
 
     requested_title: str
     canonical_title: str
     source_page_used: str
-    fa_title: str
-    doc_mode: str  # "transclude_params" or "standalone"
     source_api: str
     pageid: int
     revid: int
     timestamp: str
     raw_wikitext: str
-    params: list[TransclusionParam] = field(default_factory=list)
-    standalone_wikitext: str = ""
+    standalone_wikitext: str
 
 
 def request_json(
@@ -58,7 +67,7 @@ def request_json(
     timeout: int = 30,
     retries: int = 5,
 ) -> dict[str, Any]:
-    """Perform a MediaWiki GET query with exponential backoff."""
+    """Perform a read-only MediaWiki GET query with exponential backoff."""
     qs = urllib.parse.urlencode({**params, "format": "json", "formatversion": "2"})
     url = f"{api_url}?{qs}"
     last_exc: Exception | None = None
@@ -85,7 +94,7 @@ def request_json(
 
 
 def _skip_xml_code_span(text: str, pos: int) -> int | None:
-    """If an XML raw/code tag or HTML comment starts at pos, return end index; else None."""
+    """Return end index if pos starts a raw code XML tag or HTML comment, else None."""
     m = _XML_CODE_OPEN_RE.match(text, pos)
     if not m:
         return None
@@ -100,59 +109,58 @@ def _skip_xml_code_span(text: str, pos: int) -> int | None:
     return m_cl.end() if m_cl else None
 
 
-def extract_transclusion_params(wikitext: str) -> list[TransclusionParam]:
-    """Extract ordered, deduplicated {{{key|default}}} entries outside XML code tags.
+def unwrap_transclusion_defaults(wikitext: str) -> str:
+    """Unwrap {{{param|default English text}}} expressions into standalone wikitext.
 
-    Matches Module:Languages p.preload semantics while handling nested {{...}} and [[...]].
+    Raw code XML tags (<syntaxhighlight>, <code>, <pre>, <nowiki>) are left verbatim so code
+    examples like <code>{{{title}}}</code> are never modified.
     """
-    cleaned = _NOINCLUDE_RE.sub("", wikitext)
-    params: list[TransclusionParam] = []
-    seen_keys: set[str] = set()
-
+    out: list[str] = []
     i = 0
-    n = len(cleaned)
+    n = len(wikitext)
+
     while i < n:
-        if cleaned[i] == "<":
-            span_end = _skip_xml_code_span(cleaned, i)
+        if wikitext[i] == "<":
+            span_end = _skip_xml_code_span(wikitext, i)
             if span_end is not None:
+                out.append(wikitext[i:span_end])
                 i = span_end
                 continue
 
-        if cleaned[i : i + 3] == "{{{":
-            # Scan balanced triple-brace expression {{{key|default}}}
+        if wikitext[i : i + 3] == "{{{":
             t_depth = 1
             b_depth = 0
             j = i + 3
             while j < n and t_depth > 0:
-                if cleaned[j] == "<":
-                    span_end = _skip_xml_code_span(cleaned, j)
+                if wikitext[j] == "<":
+                    span_end = _skip_xml_code_span(wikitext, j)
                     if span_end is not None:
                         j = span_end
                         continue
-                if cleaned[j : j + 3] == "{{{":
+                if wikitext[j : j + 3] == "{{{":
                     t_depth += 1
                     j += 3
-                elif cleaned[j : j + 3] == "}}}" and t_depth > 0:
+                elif wikitext[j : j + 3] == "}}}" and t_depth > 0:
                     t_depth -= 1
-                    if t_depth == 0:
-                        j += 3
-                        break
                     j += 3
-                elif cleaned[j : j + 2] == "{{":
+                    if t_depth == 0:
+                        break
+                elif wikitext[j : j + 2] == "{{":
                     b_depth += 1
                     j += 2
-                elif cleaned[j : j + 2] == "}}" and b_depth > 0:
+                elif wikitext[j : j + 2] == "}}" and b_depth > 0:
                     b_depth -= 1
                     j += 2
                 else:
                     j += 1
 
             if t_depth != 0:
+                out.append("{{{")
                 i += 3
                 continue
 
-            inner = cleaned[i + 3 : j - 3]
-            # Split only at the first top-level pipe
+            inner = wikitext[i + 3 : j - 3]
+            # Locate first top-level pipe inside {{{param|default}}}
             pipe_idx = -1
             tb = 0
             bb = 0
@@ -189,34 +197,33 @@ def extract_transclusion_params(wikitext: str) -> list[TransclusionParam]:
                     k += 1
 
             if pipe_idx != -1:
-                raw_key = inner[:pipe_idx].strip()
                 raw_default = inner[pipe_idx + 1 :]
-                if (
-                    raw_key
-                    and re.match(r"^[A-Za-z0-9_ .-]+$", raw_key)
-                    and raw_key not in seen_keys
-                    and re.search(r"[A-Za-z]", raw_default)
-                ):
-                    seen_keys.add(raw_key)
-                    params.append(TransclusionParam(key=raw_key, default_en=raw_default))
+                out.append(unwrap_transclusion_defaults(raw_default))
+            else:
+                out.append(wikitext[i:j])
             i = j
             continue
 
+        out.append(wikitext[i])
         i += 1
 
-    return params
+    return "".join(out)
 
 
 def prepare_standalone_wikitext(raw_wikitext: str) -> str:
-    """Prepare standalone EN documentation wikitext for /fa translation."""
+    """Convert English Dev Wiki source (including <includeonly> / {{{param|default}}}) into clean standalone EN wikitext."""
     text = _NOINCLUDE_RE.sub("", raw_wikitext)
-    # Strip outer <onlyinclude>/<includeonly> wrapper tags while preserving body content
     text = re.sub(r"</?(?:includeonly|onlyinclude)\s*>", "", text, flags=re.I)
-    text = re.sub(r"\{\{\s*Untranslated\s*\}\}\s*", "", text, flags=re.I)
-    text = text.strip()
-    if not re.search(r"\{\{\s*Languages\b", text, re.I):
-        text = "{{Languages}}\n" + text
-    return text + "\n"
+    # Remove multilingual root-wiki switches not used on the standalone /fa wiki
+    text = re.sub(r"(?m)^[ \t]*\{\{\s*(?:LangSelect|Languages|Untranslated)\s*\}\}[ \t]*\r?\n?", "", text, flags=re.I)
+    text = re.sub(r"\{\{\s*(?:LangSelect|Languages|Untranslated)\s*\}\}", "", text, flags=re.I)
+    text = _I18N_DOC_CALL_RE.sub(
+        lambda m: _DOC_HEADINGS_MAP.get(m.group(1).lower(), m.group(1).replace("_", " ").title()),
+        text,
+    )
+    text = unwrap_transclusion_defaults(text)
+    # Strip trailing | Languages = auto metadata row on standalone FA wiki if empty/auto noise isn't needed (harmless either way)
+    return text.strip() + "\n"
 
 
 def _fetch_raw_revision(title: str, api_url: str, timeout: int, retries: int) -> tuple[dict[str, Any], str]:
@@ -248,17 +255,16 @@ def _fetch_raw_revision(title: str, api_url: str, timeout: int, retries: int) ->
 
 def fetch_english_dev_page(
     title: str,
-    api_url: str = DEFAULT_API_URL,
+    api_url: str = DEFAULT_SOURCE_API,
     timeout: int = 30,
     retries: int = 5,
-) -> DevPageDocument:
-    """Fetch English documentation page from dev.fandom.com and classify its translation mode."""
+) -> FetchedPage:
+    """Fetch English documentation page (resolving legacy /en subpage if needed) as standalone EN wikitext."""
     page, raw_wikitext = _fetch_raw_revision(title, api_url, timeout, retries)
     canonical = str(page.get("title", title))
     rev = page["revisions"][0]
     source_used = canonical
 
-    # Handle legacy /en shell pages (where parent contains only {{LangSelect}} / {{Languages}})
     shell_check = _COMMENT_RE.sub("", _NOINCLUDE_RE.sub("", raw_wikitext)).strip()
     if _LEGACY_LANG_SHELL_RE.match(shell_check):
         try:
@@ -270,34 +276,11 @@ def fetch_english_dev_page(
         except FileNotFoundError:
             pass
 
-    params = extract_transclusion_params(raw_wikitext)
-    if params and (
-        "<includeonly" in raw_wikitext.lower()
-        or "{{languages" in raw_wikitext.lower()
-        or "{{infobox" in raw_wikitext.lower()
-        or len(params) >= 2
-    ):
-        return DevPageDocument(
-            requested_title=title,
-            canonical_title=canonical,
-            source_page_used=source_used,
-            fa_title=f"{canonical}/fa",
-            doc_mode="transclude_params",
-            source_api=api_url,
-            pageid=int(page.get("pageid", 0) or 0),
-            revid=int(rev.get("revid", 0) or 0),
-            timestamp=str(rev.get("timestamp", "")),
-            raw_wikitext=raw_wikitext,
-            params=params,
-        )
-
     standalone_wt = prepare_standalone_wikitext(raw_wikitext)
-    return DevPageDocument(
+    return FetchedPage(
         requested_title=title,
         canonical_title=canonical,
         source_page_used=source_used,
-        fa_title=f"{canonical}/fa",
-        doc_mode="standalone",
         source_api=api_url,
         pageid=int(page.get("pageid", 0) or 0),
         revid=int(rev.get("revid", 0) or 0),

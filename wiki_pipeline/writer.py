@@ -1,4 +1,4 @@
-"""Section/parameter Gemini API writer for dev.fandom.com /fa documentation."""
+"""Section-by-section Gemini API writer for standalone Persian pages on dev.fandom.com/fa."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from .config import (
     DEFAULT_GLOSSARY_PATH,
     SERIES_4_FALLBACK_MODELS,
 )
-from .fetcher import DevPageDocument
+from .fetcher import FetchedPage
 from .qa_gate import BANNED_BOILERPLATE_PATTERNS
 from .ref_manager import RefLockResult, find_tokens, lock_references
 
@@ -37,10 +37,9 @@ _H2_LINE_RE = re.compile(r"(?m)^==[^=\n].*?==\s*$")
 _H2_CAPTURE_RE = re.compile(r"^==\s*([^=\n]+?)\s*==\s*$")
 _ALL_HEADINGS_RE = re.compile(r"(?m)^={2,6}[^=\n].*?={2,6}\s*$")
 _CODE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n|\n\s*```\s*$")
-_FILE_LINK_NAME_RE = re.compile(r"\[\[(?:File|Image)\s*:\s*([^|\]]+)", re.I)
+_FILE_LINK_NAME_RE = re.compile(r"\[\[(?:File|Image|پرونده|تصویر)\s*:\s*([^|\]]+)", re.I)
 _GALLERY_BLOCK_RE = re.compile(r"<gallery\b[^>]*>(.*?)</gallery>", re.S | re.I)
 _DEFAULT_BATCH_MAX_CHARS = 7000
-_PARAM_BATCH_MAX_CHARS = 6000
 
 _STANDARD_BYPASS_H2: dict[str, str] = {
     "see also": "جستارهای وابسته",
@@ -49,16 +48,16 @@ _STANDARD_BYPASS_H2: dict[str, str] = {
     "external links": "پیوند به بیرون",
 }
 _HTML_WRAPPER_TAG_RE = re.compile(r"</?(?:div|span|center|references|br|hr)\b[^>]*>", re.I)
-_SIMPLE_WIKILINK_RE = re.compile(r"\[\[(?!(?:Category|File|Image)\s*:)[^\]|\n]+\]\]", re.I)
+_SIMPLE_WIKILINK_RE = re.compile(r"\[\[(?!(?:Category|رده|File|Image|پرونده|تصویر)\s*:)[^\]|\n]+\]\]", re.I)
 _BARE_EXT_LINK_RE = re.compile(r"\[(?:https?://[^\s\]]+|__URL_\d{3,}__)\]")
 
-SYSTEM_INSTRUCTION = """You are an expert Persian (Farsi) technical documentation translator for Fandom Developers Wiki (dev.fandom.com).
-Your job is to translate English MediaWiki technical documentation (JavaScript enhancements, CSS stylesheets, Global Lua Modules, and developer guides) into clear, natural, authoritative Persian wikitext.
+SYSTEM_INSTRUCTION = """You are an expert Persian (Farsi) technical documentation translator for the standalone Persian Fandom Developers Wiki (dev.fandom.com/fa).
+Your job is to translate English MediaWiki technical documentation from dev.fandom.com (JavaScript enhancements, CSS stylesheets, Global Lua Modules, and developer guides) into clear, natural, authoritative standalone Persian wikitext.
 
 MANDATORY RULES:
 1. COMPLETENESS & ZERO SUMMARIZATION:
    - Translate 100% of all descriptions, instructions, parameter explanations, bullet points, warnings, table cells, and notes.
-   - NEVER omit, shorten, or summarize any sentence, parameter item, or row.
+   - NEVER omit, shorten, or summarize any sentence, list item, or table row.
 
 2. IMMUTABLE PLACEHOLDER TOKENS (CRITICAL):
    - Input contains locked immutable placeholders: __REF_001__, __CODE_001__, __MAGIC_001__, __TPLPARAM_001__, __URL_001__, __IW_001__, __MWPAGE_001__, __IDENT_001__.
@@ -67,19 +66,21 @@ MANDATORY RULES:
    - Notice __MWPAGE_XXX__ locks technical page names (MediaWiki:..., Special:..., Module:...).
    - Notice __IDENT_XXX__ locks JS/CSS/Lua filenames and API/config identifiers (do NOT translate or alter).
    - Notice __TPLPARAM_XXX__= represents a locked template parameter key; keep the key untouched and translate ONLY the English prose value after '='.
-   - Keep line breaks after tokens: NEVER glue a heading (== ... ==) or File: line right after a placeholder token.
+   - Keep line breaks after tokens: NEVER glue a heading (== ... ==) or File/پرونده line right after a placeholder token.
 
-3. DEV WIKI HOST RULES (dev.fandom.com IS AN ENGLISH HOST WIKI):
-   - Keep ALL template names in English (e.g., {{Languages}}, {{Infobox JavaScript}}, {{Infobox CSS}}, {{Infobox Lua}}, {{Script Install}}, {{Lua Install}}, {{CSS Install}}, {{i18n|...}}, {{Main}}, {{for}}, {{t|...}}). NEVER translate template names.
-   - Keep file links strictly as [[File:...]] (NEVER write [[پرونده:...]] or [[فایل:...]]), and NEVER rename file names inside [[File:...]].
-   - Keep [[Category:...]] namespace in English if present in the source section.
-   - For piped links like [[MediaWiki:ImportJS|ImportJS page]] or [[__MWPAGE_001__|explanation]], keep targets untouched and translate ONLY the display label after '|'.
+3. PERSIAN DEV WIKI (dev.fandom.com/fa) TARGET RULES:
+   - dev.fandom.com/fa is a separate natively RTL Persian MediaWiki instance. Write normal standalone Persian wikitext (do NOT emit {{LangSelect}}, {{Languages}}, {{Untranslated}}, or HTML dir="rtl" wrappers).
+   - Keep Dev Wiki template names untouched in English (e.g., {{Infobox JavaScript}}, {{Infobox CSS}}, {{Infobox Lua}}, {{Script Install}}, {{Lua Install}}, {{CSS Install}}, {{Documentation}}, {{MessageBox}}, {{Main}}, {{for}}, {{t|...}}). NEVER translate template names or strip templates.
+   - Keep file links as [[File:...]] or [[پرونده:...]] (NEVER write [[فایل:...]]), and NEVER rename or translate filenames inside file links or <gallery>.
+   - Preserve categories as [[رده:...]] or [[Category:...]] without altering filenames or dropping categories.
+   - For piped links like [[MediaWiki:ImportJS|ImportJS page]] or [[Installation|Install]], keep targets untouched and translate ONLY the display label after '|'.
 
 4. PERSIAN ORTHOGRAPHY & TERMINOLOGY:
    - Use standard Persian ی and ک (NEVER Arabic ي or ك).
    - Use proper Persian half-spaces (ZWNJ, نیم‌فاصله) in words such as می‌شود، نمی‌شود، اسکریپت‌ها، شیوه‌نامه‌ها، پودمان‌ها، جعبه‌اطلاعات، ویکی‌متن.
    - Refer to Fandom as «فندوم» consistently.
-   - Output ONLY the translated wikitext (or requested <<<PARAM:...>>> blocks) with ZERO markdown code fences (```) and ZERO extra commentary."""
+   - Preserve exact level-2 (== ... ==) and deeper heading structure outside code blocks.
+   - Output ONLY the translated wikitext with ZERO markdown code fences (```) and ZERO extra commentary."""
 
 
 @dataclass(slots=True)
@@ -103,89 +104,11 @@ class ArticleWriteResult:
     en_combined_for_qa: str
     merged_ref_lock: RefLockResult
     merged_code_lock: CodeLockResult
-    expected_param_keys: list[str] = field(default_factory=list)
     sections: list[SectionResult] = field(default_factory=list)
     api_calls: int = 0
     bypassed_sections: int = 0
     batched_calls: int = 0
     used_batching: bool = False
-
-
-def _shift_tokens(text: str, offsets: dict[str, int]) -> str:
-    """Shift per-item placeholder token numbers by offsets to build globally unique tokens."""
-    pat = re.compile(r"__(REF|CODE|MAGIC|TPLPARAM|URL|IW|MWPAGE|IDENT)_(\d{3,})__")
-    return pat.sub(
-        lambda m: f"__{m.group(1)}_{int(m.group(2)) + offsets.get(m.group(1), 0):03d}__",
-        text,
-    )
-
-
-def lock_document_params(
-    doc: DevPageDocument,
-) -> tuple[list[tuple[str, str]], RefLockResult, CodeLockResult]:
-    """Lock each extracted parameter independently while merging globally unique token maps."""
-    locked_items: list[tuple[str, str]] = []
-    merged_refs: dict[str, str] = {}
-    total_refs = 0
-    merged_code: dict[str, str] = {}
-    merged_magic: dict[str, str] = {}
-    merged_tpl: dict[str, str] = {}
-    merged_url: dict[str, str] = {}
-    merged_iw: dict[str, str] = {}
-    merged_mw: dict[str, str] = {}
-    merged_ident: dict[str, str] = {}
-
-    offsets: dict[str, int] = {
-        "REF": 0, "CODE": 0, "MAGIC": 0, "TPLPARAM": 0,
-        "URL": 0, "IW": 0, "MWPAGE": 0, "IDENT": 0,
-    }
-
-    for p in doc.params:
-        rlock = lock_references(p.default_en)
-        total_refs += rlock.total_found
-        shifted_ref_text = _shift_tokens(rlock.masked_text, {"REF": offsets["REF"]})
-        for tok, val in rlock.ref_map.items():
-            new_tok = _shift_tokens(tok, {"REF": offsets["REF"]})
-            merged_refs[new_tok] = val
-        offsets["REF"] += len(rlock.ref_map)
-
-        clock = lock_protected_constructs(shifted_ref_text)
-        local_offsets = {k: offsets[k] for k in ("CODE", "MAGIC", "TPLPARAM", "URL", "IW", "MWPAGE", "IDENT")}
-        final_masked = _shift_tokens(clock.masked_text, local_offsets)
-
-        # Also shift nested inner tokens inside dictionary values (except REF which is already globally numbered)
-        for src_map, dst_map, prefix in (
-            (clock.code_map, merged_code, "CODE"),
-            (clock.magic_map, merged_magic, "MAGIC"),
-            (clock.tplparam_map, merged_tpl, "TPLPARAM"),
-            (clock.url_map, merged_url, "URL"),
-            (clock.iw_map, merged_iw, "IW"),
-            (clock.mwpage_map, merged_mw, "MWPAGE"),
-            (clock.ident_map, merged_ident, "IDENT"),
-        ):
-            for tok, val in src_map.items():
-                new_tok = _shift_tokens(tok, {prefix: offsets[prefix]})
-                dst_map[new_tok] = _shift_tokens(val, local_offsets)
-            offsets[prefix] += len(src_map)
-
-        locked_items.append((p.key, final_masked))
-
-    merged_ref_res = RefLockResult(
-        masked_text="\n".join(v for _, v in locked_items),
-        ref_map=merged_refs,
-        total_found=total_refs,
-    )
-    merged_code_res = CodeLockResult(
-        masked_text="\n".join(v for _, v in locked_items),
-        code_map=merged_code,
-        magic_map=merged_magic,
-        tplparam_map=merged_tpl,
-        url_map=merged_url,
-        iw_map=merged_iw,
-        mwpage_map=merged_mw,
-        ident_map=merged_ident,
-    )
-    return locked_items, merged_ref_res, merged_code_res
 
 
 def _normalize_fa_term(term: str) -> str:
@@ -270,7 +193,7 @@ def _extract_file_names(text: str) -> list[str]:
             if not line or line.startswith("<"):
                 continue
             fname = line.split("|", 1)[0].strip()
-            if fname.lower().startswith(("file:", "image:")):
+            if fname.lower().startswith(("file:", "image:", "پرونده:", "تصویر:")):
                 fname = fname.split(":", 1)[1].strip()
             if fname:
                 names.append(fname)
@@ -295,7 +218,6 @@ def format_short_api_error(exc: Exception, max_len: int = 160) -> str:
         raw_msg = re.sub(r"\s+", " ", str(exc)).strip()
         out = f"{name}: {raw_msg}" if raw_msg else name
 
-    # Scrub any API key, query credential, or Bearer token pattern unconditionally
     out = re.sub(
         r"AIza[0-9A-Za-z_-]{8,}"
         r"|([?&](?:key|api_key|token|lgpassword|lgtoken)=)[^&\s\"']+"
@@ -375,7 +297,7 @@ def try_bypass_template_section(section_text: str) -> str | None:
     body = "\n".join(lines[1:]).strip()
     if not body or find_tokens(body) or find_lock_tokens(body):
         return None
-    if re.search(r"<ref\b|<gallery\b|\[\[(?:File|Image|Category)\s*:", body, re.I):
+    if re.search(r"<ref\b|<gallery\b|\[\[(?:File|Image|پرونده|تصویر|Category|رده)\s*:", body, re.I):
         return None
     check = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
     check = _HTML_WRAPPER_TAG_RE.sub(" ", check)
@@ -420,7 +342,7 @@ def split_into_sections(wikitext: str, max_section_chars: int = 13_000) -> list[
 
 
 class GeminiSectionWriter:
-    """Writes Persian Dev Wiki documentation using Gemini Series-4 models with fallback."""
+    """Writes standalone Persian Dev Wiki pages using Gemini Series-4 models with fallback."""
 
     def __init__(
         self,
@@ -607,7 +529,7 @@ class GeminiSectionWriter:
         if len(out_files) != len(src_files):
             issues.append(f"File link count mismatch (expected {len(src_files)}, got {len(out_files)})")
         if find_glued_token_lines(norm_out):
-            issues.append("Missing newline after locked token before heading or File: line")
+            issues.append("Missing newline after locked token before heading or File line")
         if norm_out.count("[[") != norm_out.count("]]"):
             issues.append(f"Unbalanced [[ vs ]] ({norm_out.count('[[')} vs {norm_out.count(']]')})")
         if norm_out.count("{{") != norm_out.count("}}") and (norm_out.count("{{") - norm_out.count("}}")) != (
@@ -615,164 +537,6 @@ class GeminiSectionWriter:
         ):
             issues.append(f"Unbalanced {{ vs }} ({norm_out.count('{{')} vs {norm_out.count('}}')})")
         return issues
-
-    def _translate_single_param(self, source_title: str, fa_title: str, key: str, locked_en: str) -> str:
-        hints = _match_glossary_hints(locked_en, self.glossary_pairs, limit=25)
-        hint_block = "\n".join(f"- {h}" for h in hints) if hints else "- (none)"
-        exp_refs = find_tokens(locked_en)
-        exp_locks = find_lock_tokens(locked_en)
-        prompt = (
-            f"Dev Wiki Page: '{source_title}' -> Persian Subpage: '{fa_title}'\n"
-            f"Parameter key: {key}\n"
-            f"Preserve reference tokens verbatim: {', '.join(exp_refs) if exp_refs else 'None'}\n"
-            f"Preserve locked code/page/identifier tokens verbatim: {', '.join(exp_locks) if exp_locks else 'None'}\n\n"
-            f"Glossary:\n{hint_block}\n\n"
-            f"Translate ONLY the English parameter value below into natural Persian wikitext "
-            f"(output ONLY the translated value itself, no key name, no markers):\n\n"
-            f"--- VALUE START ---\n{locked_en}\n--- VALUE END ---"
-        )
-        out = self._call_model(prompt)
-        out = normalize_loose_lock_tokens(out, set(exp_locks))
-        issues = self._validate_fragment(locked_en, out, exp_refs, exp_locks, check_headings=False)
-        if issues:
-            repair_prompt = (
-                f"{prompt}\n\nFix these validation errors in your previous draft:\n"
-                + "\n".join(f"- {iss}" for iss in issues)
-                + f"\n\n--- PREVIOUS DRAFT ---\n{out}\n--- END ---"
-            )
-            cand = normalize_loose_lock_tokens(self._call_model(repair_prompt), set(exp_locks))
-            if len(self._validate_fragment(locked_en, cand, exp_refs, exp_locks, check_headings=False)) <= len(issues):
-                out = cand
-        return out.strip()
-
-    @staticmethod
-    def _parse_param_batch_response(raw_out: str, expected_keys: list[str]) -> dict[str, str] | None:
-        parsed: dict[str, str] = {}
-        pat = re.compile(r"<<<PARAM:([^\n>]+)>>>\s*\n(.*?)\n?\s*<<<END_PARAM>>>", re.S)
-        for m in pat.finditer(raw_out):
-            k = m.group(1).strip()
-            if k in expected_keys and k not in parsed:
-                parsed[k] = m.group(2).strip()
-        if len(parsed) != len(expected_keys):
-            return None
-        return parsed
-
-    def _translate_param_batch(
-        self,
-        source_title: str,
-        fa_title: str,
-        batch_items: list[tuple[str, str]],
-    ) -> dict[str, str]:
-        if len(batch_items) == 1:
-            k, val = batch_items[0]
-            return {k: self._translate_single_param(source_title, fa_title, k, val)}
-
-        combined = "\n".join(v for _, v in batch_items)
-        hints = _match_glossary_hints(combined, self.glossary_pairs, limit=30)
-        hint_block = "\n".join(f"- {h}" for h in hints) if hints else "- (none)"
-        blocks = "\n\n".join(f"<<<PARAM:{k}>>>\n{v}\n<<<END_PARAM>>>" for k, v in batch_items)
-        exp_keys = [k for k, _ in batch_items]
-
-        prompt = (
-            f"Dev Wiki Page: '{source_title}' -> Persian Subpage: '{fa_title}'\n"
-            f"Translate all {len(batch_items)} named transclusion parameters below into natural Persian wikitext.\n"
-            f"Keep EVERY delimiter <<<PARAM:...>>> and <<<END_PARAM>>> EXACTLY unchanged.\n"
-            f"Keep EVERY __CODE_XXX__, __REF_XXX__, __MWPAGE_XXX__, __IDENT_XXX__, __URL_XXX__, __IW_XXX__, __TPLPARAM_XXX__, __MAGIC_XXX__ token verbatim.\n\n"
-            f"Glossary:\n{hint_block}\n\n"
-            f"--- PARAMS START ---\n{blocks}\n--- PARAMS END ---"
-        )
-        raw_out = self._call_model(prompt)
-        parsed = self._parse_param_batch_response(raw_out, exp_keys)
-        if parsed is not None:
-            all_ok = True
-            cleaned: dict[str, str] = {}
-            for k, src_v in batch_items:
-                cand = normalize_loose_lock_tokens(parsed[k], set(find_lock_tokens(src_v)))
-                iss = self._validate_fragment(src_v, cand, find_tokens(src_v), find_lock_tokens(src_v), check_headings=False)
-                if iss:
-                    all_ok = False
-                    break
-                cleaned[k] = cand
-            if all_ok:
-                return cleaned
-
-        # Fallback: translate each parameter individually for guaranteed accuracy
-        return {
-            k: self._translate_single_param(source_title, fa_title, k, src_v)
-            for k, src_v in batch_items
-        }
-
-    def write_dev_page(
-        self,
-        doc: DevPageDocument,
-        verbose: bool = True,
-        enable_batching: bool = True,
-    ) -> ArticleWriteResult:
-        """Translate either a transclusion-parameter Dev Wiki page or a standalone page."""
-        self.models_used.clear()
-        if doc.doc_mode == "transclude_params":
-            return self._write_transcluded_page(doc, verbose=verbose, enable_batching=enable_batching)
-        return self._write_standalone_page(doc, verbose=verbose, enable_batching=enable_batching)
-
-    def _write_transcluded_page(
-        self,
-        doc: DevPageDocument,
-        verbose: bool,
-        enable_batching: bool,
-    ) -> ArticleWriteResult:
-        locked_items, ref_lock, code_lock = lock_document_params(doc)
-        batches: list[list[tuple[str, str]]] = []
-        if enable_batching:
-            cur_group: list[tuple[str, str]] = []
-            cur_len = 0
-            for k, v in locked_items:
-                if cur_group and cur_len + len(v) > _PARAM_BATCH_MAX_CHARS:
-                    batches.append(cur_group)
-                    cur_group = [(k, v)]
-                    cur_len = len(v)
-                else:
-                    cur_group.append((k, v))
-                    cur_len += len(v)
-            if cur_group:
-                batches.append(cur_group)
-        else:
-            batches = [[item] for item in locked_items]
-
-        translated_map: dict[str, str] = {}
-        batched_calls = 0
-        for idx, grp in enumerate(batches, 1):
-            if verbose:
-                names = ", ".join(k for k, _ in grp[:4]) + (f" (+{len(grp)-4})" if len(grp) > 4 else "")
-                print(f"  [ParamBatch {idx}/{len(batches)}] {len(grp)} params ({names})", flush=True)
-            res_map = self._translate_param_batch(doc.canonical_title, doc.fa_title, grp)
-            if len(grp) > 1:
-                batched_calls += 1
-            translated_map.update(res_map)
-
-        param_lines: list[str] = []
-        for k, _ in locked_items:
-            val = translated_map[k].strip()
-            if "\n" in val or val.startswith(("*", "#", ";", ":", "{|")):
-                param_lines.append(f"| {k} =\n{val}")
-            else:
-                param_lines.append(f"| {k} = {val}")
-
-        body = f"{{{{:{doc.canonical_title}\n" + "\n".join(param_lines) + "\n}}"
-        en_combined = "\n".join(p.default_en for p in doc.params)
-        return ArticleWriteResult(
-            source_title=doc.canonical_title,
-            fa_title=doc.fa_title,
-            doc_mode="transclude_params",
-            model_used=", ".join(dict.fromkeys(self.models_used)) or self.model,
-            persian_wikitext=body,
-            en_combined_for_qa=en_combined,
-            merged_ref_lock=ref_lock,
-            merged_code_lock=code_lock,
-            expected_param_keys=[p.key for p in doc.params],
-            api_calls=self.api_calls,
-            batched_calls=batched_calls,
-            used_batching=enable_batching and any(len(g) > 1 for g in batches),
-        )
 
     def _write_chunk_standalone(
         self,
@@ -790,7 +554,8 @@ class GeminiSectionWriter:
         s_h2 = len(_H2_LINE_RE.findall(chunk_text))
         s_all = len(_ALL_HEADINGS_RE.findall(chunk_text))
         prompt = (
-            f"Dev Wiki Page: '{source_title}' -> Persian Subpage: '{fa_title}'\n"
+            f"Source English Dev Wiki Page (dev.fandom.com): '{source_title}' -> "
+            f"Target Persian Dev Wiki Page (dev.fandom.com/fa): '{fa_title}'\n"
             f"Section {chunk_idx + 1} of {total_chunks}\n"
             f"Required exact heading counts: level-2={s_h2}, total={s_all}\n"
             f"Required ref tokens verbatim: {', '.join(exp_refs) if exp_refs else 'None'}\n"
@@ -820,13 +585,18 @@ class GeminiSectionWriter:
         issues = self._validate_fragment(chunk_text, out, exp_refs, exp_locks, check_headings=True)
         return out, attempts, issues
 
-    def _write_standalone_page(
+    def write_article(
         self,
-        doc: DevPageDocument,
-        verbose: bool,
-        enable_batching: bool,
+        fetched: FetchedPage,
+        fa_title: str | None = None,
+        verbose: bool = True,
+        enable_batching: bool = True,
     ) -> ArticleWriteResult:
-        ref_lock = lock_references(doc.standalone_wikitext)
+        """Translate a standalone English Dev Wiki page cleanly for dev.fandom.com/fa."""
+        self.models_used.clear()
+        target_fa = (fa_title or fetched.canonical_title).strip()
+
+        ref_lock = lock_references(fetched.standalone_wikitext)
         code_lock = lock_protected_constructs(ref_lock.masked_text)
         raw_sections = split_into_sections(code_lock.masked_text)
 
@@ -882,7 +652,7 @@ class GeminiSectionWriter:
             if len(group) == 1:
                 sec = group[0]
                 out_sec, att, _ = self._write_chunk_standalone(
-                    doc.canonical_title, doc.fa_title, llm_pos - 1, len(llm_units), sec,
+                    fetched.canonical_title, target_fa, llm_pos - 1, len(llm_units), sec,
                     find_tokens(sec), find_lock_tokens(sec), verbose,
                 )
                 results.append(SectionResult(sec_counter, sec.splitlines()[0], sec, out_sec, [], [], att))
@@ -891,7 +661,7 @@ class GeminiSectionWriter:
 
             batch_src = "\n\n".join(group)
             out_batch, att, issues = self._write_chunk_standalone(
-                doc.canonical_title, doc.fa_title, llm_pos - 1, len(llm_units), batch_src,
+                fetched.canonical_title, target_fa, llm_pos - 1, len(llm_units), batch_src,
                 find_tokens(batch_src), find_lock_tokens(batch_src), verbose,
             )
             if not issues and len(out_batch.strip()) < len(batch_src.strip()) * 0.50:
@@ -903,20 +673,31 @@ class GeminiSectionWriter:
             else:
                 for sub_i, sec in enumerate(group, 1):
                     s_out, s_att, _ = self._write_chunk_standalone(
-                        doc.canonical_title, doc.fa_title, sub_i - 1, len(group), sec,
+                        fetched.canonical_title, target_fa, sub_i - 1, len(group), sec,
                         find_tokens(sec), find_lock_tokens(sec), verbose,
                     )
                     results.append(SectionResult(sec_counter, sec.splitlines()[0], sec, s_out, [], [], s_att))
                     sec_counter += 1
 
-        combined = "\n\n".join(r.persian_wikitext.strip() for r in results).strip() + "\n"
+        combined = "\n\n".join(r.persian_wikitext.strip() for r in results).strip()
+
+        en_iw = f"[[en:{fetched.canonical_title}]]"
+        preserved_iws = [
+            iw.strip() for iw in code_lock.lang_interwikis
+            if not re.match(r"^\[\[(?:en|fa):", iw.strip(), re.I)
+        ]
+        all_iws = list(dict.fromkeys([*preserved_iws, en_iw]))
+        if all_iws:
+            combined = (combined + "\n\n" if combined else "") + "\n".join(all_iws)
+        combined = combined.strip() + "\n"
+
         return ArticleWriteResult(
-            source_title=doc.canonical_title,
-            fa_title=doc.fa_title,
+            source_title=fetched.canonical_title,
+            fa_title=target_fa,
             doc_mode="standalone",
             model_used=", ".join(dict.fromkeys(self.models_used)) or self.model,
             persian_wikitext=combined,
-            en_combined_for_qa=doc.standalone_wikitext,
+            en_combined_for_qa=fetched.standalone_wikitext,
             merged_ref_lock=ref_lock,
             merged_code_lock=code_lock,
             sections=results,
@@ -925,3 +706,5 @@ class GeminiSectionWriter:
             batched_calls=batched_calls,
             used_batching=used_batching,
         )
+
+    write_dev_page = write_article

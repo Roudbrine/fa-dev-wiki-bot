@@ -1,27 +1,32 @@
-"""Dev Wiki template preservation and RTL container formatting for /fa pages."""
+"""Template cleanup and native Persian MediaWiki alias handling for dev.fandom.com/fa."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 
-_BOTTOM_CAT_RE = re.compile(r"(?m)^[ \t]*\[\[(?:Category|رده):[^\]\n]+\]\][ \t]*\r?\n?", re.I)
-_BAD_FILE_NS_RE = re.compile(r"\[\[(?:فایل|پرونده|تصویر)\s*:", re.I)
-_BAD_CATEGORY_NS_RE = re.compile(r"\[\[رده\s*:", re.I)
+_BAD_FILE_NS_RE = re.compile(r"\[\[فایل\s*:", re.I)
 _UNTRANSLATED_RE = re.compile(r"\{\{\s*Untranslated\s*\}\}\s*\n?", re.I)
-_RTL_OPEN_RE = re.compile(r'^<div\b[^>]*\bdir=["\']rtl["\'][^>]*>', re.I)
+_LANG_SHELL_RE = re.compile(r"\{\{\s*(?:LangSelect|Languages)\s*\}\}\s*\n?", re.I)
+
+# Templates that ALREADY exist natively on dev.fandom.com/fa under English or starter aliases
+SIMPLE_TEMPLATE_RENAMES: dict[str, str] = {
+    "doc": "Documentation",
+    "tl": "t",
+    "Message box": "MessageBox",
+}
 
 
 @dataclass(slots=True)
 class TemplateMapResult:
-    """Result of Dev Wiki template cleanup and RTL wrapper formatting."""
+    """Result of normalizing template calls and namespaces for dev.fandom.com/fa."""
 
     wikitext: str
     replacements_applied: list[str] = field(default_factory=list)
 
 
 def map_templates(wikitext: str) -> TemplateMapResult:
-    """Ensure EN Dev Wiki file/category namespaces and strip any leftover {{Untranslated}} tag."""
+    """Strip root-wiki language shells, normalize simple template aliases, and fix invalid file prefixes."""
     applied: list[str] = []
     mapped = wikitext
 
@@ -29,36 +34,19 @@ def map_templates(wikitext: str) -> TemplateMapResult:
         mapped = _UNTRANSLATED_RE.sub("", mapped)
         applied.append("removed:{{Untranslated}}")
 
-    if _BAD_FILE_NS_RE.search(mapped):
-        mapped = _BAD_FILE_NS_RE.sub("[[File:", mapped)
-        applied.append("localized-file-ns->File:")
+    if _LANG_SHELL_RE.search(mapped):
+        mapped = _LANG_SHELL_RE.sub("", mapped)
+        applied.append("removed:LangSelect/Languages")
 
-    if _BAD_CATEGORY_NS_RE.search(mapped):
-        mapped = _BAD_CATEGORY_NS_RE.sub("[[Category:", mapped)
-        applied.append("رده->Category:")
+    for src_name, dst_name in SIMPLE_TEMPLATE_RENAMES.items():
+        pat = re.compile(rf"(\{{\{{\s*){re.escape(src_name)}(\s*(?:\||\}}))")
+        if pat.search(mapped):
+            mapped = pat.sub(rf"\1{dst_name}\2", mapped)
+            applied.append(f"{src_name}->{dst_name}")
+
+    # MediaWiki FA accepts [[File:...]] and [[پرونده:...]], never [[فایل:...]]
+    if _BAD_FILE_NS_RE.search(mapped):
+        mapped = _BAD_FILE_NS_RE.sub("[[پرونده:", mapped)
+        applied.append("فایل->پرونده")
 
     return TemplateMapResult(wikitext=mapped, replacements_applied=applied)
-
-
-def wrap_rtl_container(wikitext: str) -> str:
-    """Wrap translated /fa page content in <div lang='fa' dir='rtl' class='mw-content-rtl'>.
-
-    Bottom [[Category:...]] lines are placed cleanly outside the wrapper div.
-    """
-    stripped = wikitext.strip()
-    if _RTL_OPEN_RE.match(stripped) and stripped.endswith("</div>"):
-        return stripped + "\n"
-
-    categories: list[str] = []
-
-    def _collect_cat(m: re.Match[str]) -> str:
-        line = m.group(0).strip()
-        if line:
-            categories.append(line)
-        return ""
-
-    body = _BOTTOM_CAT_RE.sub(_collect_cat, stripped).strip()
-    wrapped = f'<div lang="fa" dir="rtl" class="mw-content-rtl">\n{body}\n</div>'
-    if categories:
-        wrapped += "\n" + "\n".join(categories)
-    return wrapped + "\n"

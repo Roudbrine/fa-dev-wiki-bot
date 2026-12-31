@@ -1,4 +1,4 @@
-"""Internal wikilink mapper for dev.fandom.com /fa subpages."""
+"""Internal wikilink mapper for separate Persian wiki dev.fandom.com/fa."""
 
 from __future__ import annotations
 
@@ -12,16 +12,26 @@ _WIKILINK_RE = re.compile(r"\[\[([^\]|\n]+?)(\|[^\]\n]*)?\]\]")
 _UNMAPPED_PREFIXES = (
     "file:",
     "image:",
+    "پرونده:",
+    "تصویر:",
     "category:",
+    "رده:",
     "special:",
+    "ویژه:",
     "media:",
     "mediawiki:",
+    "مدیاویکی:",
     "module:",
+    "پودمان:",
     "template:",
+    "الگو:",
     "user:",
+    "کاربر:",
     "help:",
+    "راهنما:",
     "dev wiki:",
     "project:",
+    "ویکی توسعه‌دهندگان فن‌دام:",
     "forum:",
     "board:",
     "w:",
@@ -37,7 +47,7 @@ _UNMAPPED_PREFIXES = (
 
 @dataclass(slots=True)
 class LinkMapResult:
-    """Result of mapping internal Dev Wiki links to existing /fa subpages."""
+    """Result of mapping internal links onto renamed Persian pages on dev.fandom.com/fa."""
 
     wikitext: str
     mapped_links: list[str] = field(default_factory=list)
@@ -52,13 +62,13 @@ def _norm_key(title: str) -> str:
 
 def map_internal_links(
     wikitext: str,
-    translated_targets: dict[str, str],
+    target_title_map: dict[str, str],
 ) -> LinkMapResult:
-    """Redirect internal mainspace links to <Target>/fa ONLY when /fa already exists in state DB.
+    """Rewrite [[Target|Label]] links if the target already has a distinct Persian title (e.g. Repository -> مخزن کد منبع).
 
-    Leaves code blocks, MediaWiki:/Module:/Template:/Special:/File: and external interwikis untouched.
+    Leaves code blocks, File/MediaWiki/Module/Template/Special/interwiki links untouched.
     """
-    norm_index = {_norm_key(en): fa for en, fa in translated_targets.items() if en and fa}
+    norm_index = {_norm_key(en): fa for en, fa in target_title_map.items() if en and fa and en != fa}
     if not norm_index:
         return LinkMapResult(wikitext=wikitext)
 
@@ -71,10 +81,7 @@ def map_internal_links(
         low = raw_target.lower()
         if not raw_target or raw_target.startswith("#") or low.startswith(_UNMAPPED_PREFIXES):
             return m.group(0)
-        if low.endswith("/fa"):
-            return m.group(0)
 
-        # Skip arbitrary language/interwiki colon targets
         if ":" in raw_target:
             prefix = raw_target.split(":", 1)[0].lstrip(":").strip()
             if prefix and len(prefix) <= 8 and prefix.replace("-", "").isalpha():

@@ -1,4 +1,4 @@
-"""Zero-dependency MediaWiki Action API client with cookie jar, retries, and CSRF handling."""
+"""Zero-dependency MediaWiki Action API write client locked exclusively to the Persian wiki."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .config import DEFAULT_API_URL, USER_AGENT
+from .config import DEFAULT_TARGET_API, USER_AGENT, assert_safe_target_api
 
 
 class MediaWikiError(RuntimeError):
@@ -24,16 +24,17 @@ class MediaWikiError(RuntimeError):
 
 
 class MediaWikiClient:
-    """MediaWiki client supporting POST form login, CSRF tokens, and gentle retries."""
+    """MediaWiki write client strictly restricted to https://dev.fandom.com/fa/api.php."""
 
     def __init__(
         self,
-        api_url: str = DEFAULT_API_URL,
+        api_url: str = DEFAULT_TARGET_API,
         timeout: int = 45,
         retries: int = 6,
         user_agent: str = USER_AGENT,
     ) -> None:
-        self.api_url = api_url
+        # Hard guard checked at construction AND again before every login/write action
+        self.api_url = assert_safe_target_api(api_url)
         self.timeout = timeout
         self.retries = retries
         self.user_agent = user_agent
@@ -42,7 +43,8 @@ class MediaWikiClient:
         self._logged_in = False
 
     def request(self, params: dict[str, Any], method: str = "POST") -> dict[str, Any]:
-        """Send an Action API request with retry backoff on transient errors."""
+        """Send an Action API request after re-verifying target endpoint safety."""
+        assert_safe_target_api(self.api_url)
         last_exc: Exception | None = None
         for attempt in range(self.retries):
             try:
@@ -95,7 +97,8 @@ class MediaWikiClient:
         raise RuntimeError(f"MediaWiki request failed after retries: {type(last_exc).__name__}")
 
     def login(self, username: str, password: str) -> None:
-        """Authenticate via action=login using POST form body (never logs secrets)."""
+        """Authenticate via POST form body (strictly blocked unless target is Persian wiki)."""
+        assert_safe_target_api(self.api_url)
         tok_resp = self.request(
             {
                 "action": "query",
@@ -124,7 +127,8 @@ class MediaWikiClient:
         self._logged_in = True
 
     def refresh_csrf_token(self) -> str:
-        """Fetch a fresh CSRF edit token for the active session."""
+        """Fetch a fresh CSRF edit token strictly from the verified Persian wiki."""
+        assert_safe_target_api(self.api_url)
         resp = self.request(
             {
                 "action": "query",

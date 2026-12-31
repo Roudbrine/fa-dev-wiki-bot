@@ -1,4 +1,4 @@
-"""SQLite state store and safe, gentle MediaWiki publisher for dev.fandom.com /fa subpages."""
+"""SQLite state store and safe, gentle MediaWiki publisher strictly locked to dev.fandom.com/fa."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
-    DEFAULT_API_URL,
     DEFAULT_EDIT_DELAY_SEC,
     DEFAULT_STATE_DB_PATH,
+    DEFAULT_TARGET_API,
     PROJECT_ROOT,
+    assert_safe_target_api,
     to_relative_project_path,
 )
 from .mw_client import MediaWikiClient
@@ -77,21 +78,24 @@ class PipelineStateStore:
     ) -> None:
         if status not in VALID_STATUSES:
             raise ValueError(f"Invalid status '{status}'; expected one of {VALID_STATUSES}")
-        target_fa = fa_title or f"{en_title}/fa"
+        target_fa = (fa_title or en_title).strip()
         prio = 2000 if priority is None else int(priority)
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO pages (en_title, fa_title, priority, status, lang_count, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pages (en_title, fa_title, doc_mode, priority, status, lang_count, updated_at)
+                VALUES (?, ?, 'standalone', ?, ?, ?, ?)
                 ON CONFLICT(en_title) DO UPDATE SET
                     fa_title = excluded.fa_title,
+                    doc_mode = 'standalone',
                     priority = CASE
                         WHEN ? IS NOT NULL THEN excluded.priority
                         ELSE pages.priority
                     END,
                     status = CASE
+                        WHEN excluded.status = 'existing_complete' THEN 'existing_complete'
+                        WHEN pages.status = 'existing_complete' THEN 'existing_complete'
                         WHEN pages.status = 'published' THEN 'published'
                         ELSE excluded.status
                     END,
@@ -125,7 +129,7 @@ class PipelineStateStore:
         return counts
 
     def get_translated_target_map(self) -> dict[str, str]:
-        """Return en_title -> <en_title>/fa for already translated pages."""
+        """Return en_title -> fa_title for already translated pages on dev.fandom.com/fa."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT en_title, fa_title FROM pages WHERE status IN ('published', 'existing_complete')"
@@ -137,7 +141,7 @@ class PipelineStateStore:
         en_title: str,
         fa_title: str,
         status: str,
-        doc_mode: str | None = None,
+        doc_mode: str | None = "standalone",
         en_revid: int | None = None,
         qa_report: QAReport | None = None,
         output_path: Path | None = None,
@@ -185,18 +189,18 @@ class PipelineStateStore:
 
 
 class WikiPublisher:
-    """Publishes QA-verified /fa subpages to dev.fandom.com using strict env-var authentication."""
+    """Publishes QA-verified standalone Persian pages exclusively to dev.fandom.com/fa."""
 
     def __init__(
         self,
-        api_url: str = DEFAULT_API_URL,
+        api_url: str = DEFAULT_TARGET_API,
         edit_delay_sec: float = DEFAULT_EDIT_DELAY_SEC,
         state_store: PipelineStateStore | None = None,
         bot_user: str = "",
         bot_password: str = "",
         project_root: Path = PROJECT_ROOT,
     ) -> None:
-        self.api_url = api_url
+        self.api_url = assert_safe_target_api(api_url)
         self.edit_delay_sec = max(1.0, float(edit_delay_sec))
         self.state_store = state_store or PipelineStateStore()
         self.bot_user = bot_user
@@ -207,6 +211,7 @@ class WikiPublisher:
         self._last_edit_ts = 0.0
 
     def _ensure_client(self) -> tuple[MediaWikiClient, str]:
+        self.api_url = assert_safe_target_api(self.api_url)
         if self._client is None:
             username = (
                 self.bot_user
@@ -264,7 +269,9 @@ class WikiPublisher:
         output_path: Path | None = None,
         force: bool = False,
     ) -> int | None:
-        """Enforce eligibility, QA gate, existing-/fa protection, and publish cleanly."""
+        """Enforce hard target safety guard, eligibility, QA gate, and publish cleanly."""
+        self.api_url = assert_safe_target_api(self.api_url)
+
         from .discovery import should_exclude_title
 
         excluded, reason = should_exclude_title(en_title)
@@ -273,7 +280,7 @@ class WikiPublisher:
 
         existing_row = self.state_store.get_page(en_title)
         if not dry_run and not force and existing_row and existing_row.get("status") == "existing_complete":
-            raise PermissionError(f"Refusing to overwrite existing human /fa subpage '{fa_title}'.")
+            raise PermissionError(f"Refusing to overwrite existing manual page '{fa_title}' on dev.fandom.com/fa.")
 
         if not qa_report.passed:
             err = "; ".join(qa_report.failures)
@@ -323,13 +330,13 @@ class WikiPublisher:
                 error_message=None,
                 project_root=self.project_root,
             )
-            raise PermissionError(f"Live subpage '{fa_title}' already exists; marked as existing_complete.")
+            raise PermissionError(f"Live page '{fa_title}' already exists on dev.fandom.com/fa; marked existing_complete.")
 
         self._respect_edit_delay()
         edit_summary = (
-            f"Persian translation (/fa) synchronized from English revision {en_revid}"
+            f"Persian translation synchronized from English revision {en_revid}"
             if en_revid > 0
-            else "Persian translation (/fa) synchronized from English documentation"
+            else "Persian translation synchronized from English documentation"
         )
         resp = client.request(
             {

@@ -1,4 +1,4 @@
-"""Discover, strictly filter, and prioritize Dev Wiki documentation pages into dev_pipeline_state.db."""
+"""Discover, filter, and prioritize English Dev Wiki docs against standalone dev.fandom.com/fa."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ import re
 import sys
 from typing import TYPE_CHECKING, Any
 
-from .config import DEFAULT_API_URL, DEFAULT_STATE_DB_PATH
+from .config import (
+    DEFAULT_SOURCE_API,
+    DEFAULT_STATE_DB_PATH,
+    DEFAULT_TARGET_API,
+    assert_safe_target_api,
+)
 from .fetcher import request_json
 
 if TYPE_CHECKING:
@@ -106,7 +111,6 @@ def should_exclude_title(title: str, lang_codes: set[str] | frozenset[str] | Non
         merged_langs = KNOWN_LANGUAGE_CODES if not lang_codes else (KNOWN_LANGUAGE_CODES | set(lang_codes))
         if last_seg in merged_langs:
             return True, f"language subpage (/{last_seg})"
-        # Reject language subpage nested children like AjaxBatchDelete/es/foo if ever present
         parts = [p.strip().lower() for p in clean.split("/")]
         if len(parts) >= 2 and parts[1] in merged_langs and clean != "Fandom Developers Wiki":
             return True, f"nested under language code ({parts[1]})"
@@ -114,8 +118,8 @@ def should_exclude_title(title: str, lang_codes: set[str] | frozenset[str] | Non
     return False, ""
 
 
-def fetch_site_languages(api_url: str = DEFAULT_API_URL) -> set[str]:
-    """Fetch official MediaWiki language codes recognized by dev.fandom.com."""
+def fetch_site_languages(api_url: str = DEFAULT_SOURCE_API) -> set[str]:
+    """Fetch official MediaWiki language codes recognized by source dev.fandom.com."""
     res = request_json(api_url, {"action": "query", "meta": "siteinfo", "siprop": "languages"})
     return {
         str(item["code"]).lower()
@@ -124,8 +128,11 @@ def fetch_site_languages(api_url: str = DEFAULT_API_URL) -> set[str]:
     }
 
 
-def list_all_mainspace_pages(api_url: str = DEFAULT_API_URL) -> list[str]:
-    """List all non-redirect Mainspace (ns=0) page titles on dev.fandom.com."""
+def list_all_mainspace_pages(
+    api_url: str = DEFAULT_SOURCE_API,
+    filterredir: str = "nonredirects",
+) -> list[str]:
+    """List Mainspace (ns=0) page titles on the given MediaWiki API."""
     titles: list[str] = []
     cont = ""
     while True:
@@ -133,7 +140,7 @@ def list_all_mainspace_pages(api_url: str = DEFAULT_API_URL) -> list[str]:
             "action": "query",
             "list": "allpages",
             "apnamespace": "0",
-            "apfilterredir": "nonredirects",
+            "apfilterredir": filterredir,
             "aplimit": "500",
         }
         if cont:
@@ -149,20 +156,71 @@ def list_all_mainspace_pages(api_url: str = DEFAULT_API_URL) -> list[str]:
     return titles
 
 
+def fetch_existing_target_map(target_api: str = DEFAULT_TARGET_API) -> dict[str, str]:
+    """Return lowercase en_title -> live fa_title for pages already existing on dev.fandom.com/fa."""
+    assert_safe_target_api(target_api)
+    en_to_fa: dict[str, str] = {}
+
+    # 1. All existing non-redirect and redirect titles on target FA wiki
+    all_target_titles = list_all_mainspace_pages(target_api, filterredir="all")
+    for t in all_target_titles:
+        en_to_fa[t.lower()] = t
+
+    # 2. Resolve redirects in batches of 50 so e.g. 'Repository' -> 'مخزن کد منبع'
+    redirect_titles = list_all_mainspace_pages(target_api, filterredir="redirects")
+    for i in range(0, len(redirect_titles), 50):
+        batch = redirect_titles[i : i + 50]
+        res = request_json(
+            target_api,
+            {"action": "query", "titles": "|".join(batch), "redirects": "1"},
+        )
+        for redir in res.get("query", {}).get("redirects", []):
+            src_t = str(redir.get("from", "")).strip()
+            dst_t = str(redir.get("to", "")).strip()
+            if src_t and dst_t:
+                en_to_fa[src_t.lower()] = dst_t
+
+    # 3. Inspect langlinks en on non-redirect Persian pages so manual FA titles match their EN parent
+    cont = ""
+    while True:
+        params: dict[str, str] = {
+            "action": "query",
+            "generator": "allpages",
+            "gapnamespace": "0",
+            "gapfilterredir": "nonredirects",
+            "gaplimit": "500",
+            "prop": "langlinks",
+            "lllang": "en",
+        }
+        if cont:
+            params["gapcontinue"] = cont
+        res = request_json(target_api, params)
+        for pg in res.get("query", {}).get("pages", []):
+            fa_title = str(pg.get("title", "")).strip()
+            for ll in pg.get("langlinks", []):
+                en_title = str(ll.get("title", "")).strip()
+                if en_title and fa_title:
+                    en_to_fa[en_title.lower()] = fa_title
+        cont = str(res.get("continue", {}).get("gapcontinue", ""))
+        if not cont:
+            break
+
+    return en_to_fa
+
+
 def sync_discovery_queue(
     store: PipelineStateStore,
-    api_url: str = DEFAULT_API_URL,
+    source_api: str = DEFAULT_SOURCE_API,
+    target_api: str = DEFAULT_TARGET_API,
 ) -> dict[str, Any]:
-    """Scan dev.fandom.com Mainspace docs, mark existing /fa pages complete, and enqueue pending docs."""
-    mw_langs = fetch_site_languages(api_url)
-    all_ns0 = list_all_mainspace_pages(api_url)
+    """Scan English source_api and mark pages already present on target_api as existing_complete."""
+    assert_safe_target_api(target_api)
+    mw_langs = fetch_site_languages(source_api)
+    all_ns0 = list_all_mainspace_pages(source_api, filterredir="nonredirects")
+    existing_target_map = fetch_existing_target_map(target_api)
 
-    existing_fa_bases: set[str] = set()
     lang_counts: dict[str, int] = {}
-
     for t in all_ns0:
-        if t.lower().endswith("/fa"):
-            existing_fa_bases.add(t[:-3].lower())
         if "/" in t:
             base, seg = t.rsplit("/", 1)
             if seg.lower() in (KNOWN_LANGUAGE_CODES | mw_langs):
@@ -179,7 +237,6 @@ def sync_discovery_queue(
             continue
         candidates.append(title)
 
-    # Sort deterministically by tier: Core -> Mainspace docs (most translations first) -> Global Lua Modules
     def _sort_key(t: str) -> tuple[int, int, int, str]:
         if t in core_rank:
             return (0, core_rank[t], -lang_counts.get(t, 0), t.lower())
@@ -202,16 +259,19 @@ def sync_discovery_queue(
         else:
             prio = 2000 + idx
 
-        has_fa = title.lower() in existing_fa_bases
-        status = "existing_complete" if has_fa else "pending"
-        if has_fa:
+        existing_fa = existing_target_map.get(title.lower())
+        if existing_fa:
+            fa_title = existing_fa
+            status = "existing_complete"
             existing_complete_n += 1
         else:
+            fa_title = title
+            status = "pending"
             pending_n += 1
 
         store.enqueue_page(
             en_title=title,
-            fa_title=f"{title}/fa",
+            fa_title=fa_title,
             priority=prio,
             status=status,
             lang_count=lang_counts.get(title, 0),
@@ -230,13 +290,14 @@ def sync_discovery_queue(
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="Seed dev_pipeline_state.db from dev.fandom.com.")
-    parser.add_argument("--api", default=DEFAULT_API_URL)
+    parser = argparse.ArgumentParser(description="Seed dev_pipeline_state.db from dev.fandom.com -> dev.fandom.com/fa.")
+    parser.add_argument("--source-api", default=DEFAULT_SOURCE_API)
+    parser.add_argument("--target-api", default=DEFAULT_TARGET_API)
     args = parser.parse_args(argv)
 
     from .publisher import PipelineStateStore
     store = PipelineStateStore(DEFAULT_STATE_DB_PATH)
-    stats = sync_discovery_queue(store, api_url=args.api)
+    stats = sync_discovery_queue(store, source_api=args.source_api, target_api=args.target_api)
     print(f"Discovery complete: {stats}", flush=True)
     return 0
 
